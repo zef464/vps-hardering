@@ -92,6 +92,11 @@ kernel.dmesg_restrict = 1
 CONF
 sysctl --system >/dev/null
 
+# Ubuntu 22.10+ uses ssh.socket, which ignores Port in sshd_config
+if systemctl is-active --quiet ssh.socket; then
+  systemctl disable --now ssh.socket >/dev/null 2>&1 || true
+  systemctl enable ssh.service >/dev/null 2>&1 || true
+fi
 systemctl restart ssh 2>/dev/null || systemctl restart sshd
 log "done. KEEP THIS SESSION OPEN and test in a new terminal:"
 log "  ssh -p $SSH_PORT $ADMIN_USER@<server-ip>"
