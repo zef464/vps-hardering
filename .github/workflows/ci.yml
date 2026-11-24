@@ -1,0 +1,53 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "0 5 * * 1" # weekly: catch breakage from new OpenSSH/distro packages
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: shellcheck
+        run: shellcheck --severity=style harden.sh audit.sh tests/*.sh
+      - name: bash syntax
+        run: for f in harden.sh audit.sh; do bash -n "$f"; done
+
+  unit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq bats openssh-server
+      - run: bats tests/
+
+  # Real run on a throwaway GitHub VM: apply, log in, re-run, audit.
+  integration:
+    needs: [lint, unit]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: ssh-keygen -q -t ed25519 -N "" -f ~/.ssh/ci_key
+      - name: harden (first run)
+        run: |
+          sudo PUBKEY="$(cat ~/.ssh/ci_key.pub)" SAFETY_TIMEOUT=0 \
+            INSTALL_AUDIT_TOOLS=1 ./harden.sh
+      - name: run the integration checks
+        run: sudo bash tests/integration.sh ~/.ssh/ci_key
+      - name: second run must change nothing
+        run: |
+          sudo PUBKEY="$(cat ~/.ssh/ci_key.pub)" SAFETY_TIMEOUT=0 \
+            INSTALL_AUDIT_TOOLS=1 ./harden.sh | tee second-run.log
+          grep -q "done: 0 change(s)" second-run.log
+      - name: audit report
+        if: always()
+        run: sudo ./audit.sh --ssh-audit --lynis || true
