@@ -1,41 +1,138 @@
 # vps-hardening
 
-Базовое закрытие свежего Debian/Ubuntu VPS за один запуск. Идемпотентно, можно прогонять повторно.
+[![ci](https://github.com/OWNER/vps-hardening/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/vps-hardening/actions/workflows/ci.yml)
 
-## Что делает
+Базовое закрытие свежего Debian/Ubuntu VPS одним скриптом: вход только по ключу, firewall «всё закрыто по умолчанию», защита от брутфорса, автообновления безопасности, криптография SSH по профилю [ssh-audit](https://www.ssh-audit.com/hardening_guides.html).
+
+Главное отличие от «скрипта из гайда»: **скрипт нельзя запустить так, чтобы потерять доступ к серверу.** Он проверяет конфиг до рестарта, делает бэкапы и сам откатывает SSH и firewall через 10 минут, если ты не подтвердил, что новый вход работает.
+
+## Что меняется
 
 | Было (свежий VPS) | Стало |
 |---|---|
-| root входит по паролю на 22 порту | root запрещён, вход только по ключу, пользователь `deploy`, нестандартный порт |
-| все порты открыты | `ufw`: deny incoming, открыты только SSH (с rate limit), 80/443 и, по желанию, WireGuard |
-| брутфорс SSH ничем не ограничен | `fail2ban` с нарастающим баном |
+| root входит по паролю на 22 порту | root запрещён, вход только по ключу под `deploy`, нестандартный порт, `AllowUsers` |
+| SSH открыт всему интернету | `ufw limit` на SSH; с `SSH_ALLOW_FROM` только VPN-подсеть или доверенные IP |
+| все порты открыты | `ufw`: deny incoming, открыты только SSH, 80/443 и, по желанию, WireGuard |
+| брутфорс ничем не ограничен | `fail2ban` с нарастающим баном или `CrowdSec` с общими блоклистами |
+| дефолтная криптография SSH | только современные KEX, шифры и MAC, RSA-ключи от 3072 бит, слабые DH-moduli удалены |
 | обновления вручную | `unattended-upgrades` для security-патчей |
-| дефолтные sysctl | anti-spoofing, без ICMP redirects, SYN cookies, закрытые kernel pointers |
+| дефолтные sysctl | anti-spoofing, без ICMP redirects и source routing, SYN cookies, закрытые kernel pointers |
 
-## Запуск
+Поддерживается: Debian 12/13, Ubuntu 22.04/24.04. Ubuntu 26.04 гоняется в CI.
+
+## Быстрый старт
 
 ```bash
-scp -P 22 harden.sh audit.sh root@SERVER:/root/
-ssh root@SERVER 'ADMIN_USER=deploy SSH_PORT=2222 \
-  PUBKEY="$(cat ~/.ssh/id_ed25519.pub)" WG_PORT=51820 /root/harden.sh'
-# НЕ закрывай текущую сессию, проверь вход в новом терминале:
+# 1. скопировать на сервер (ключ берётся с ТВОЕЙ машины)
+scp harden.sh audit.sh harden.conf.example root@SERVER:/root/
+scp ~/.ssh/id_ed25519.pub root@SERVER:/root/admin.pub
+
+# 2. на сервере: сначала посмотреть, что изменится
+ssh root@SERVER
+cd /root && cp harden.conf.example harden.conf && nano harden.conf
+./harden.sh --config harden.conf --dry-run
+
+# 3. применить. Текущую сессию НЕ закрывать
+./harden.sh --config harden.conf
+
+# 4. в НОВОМ терминале проверить вход и подтвердить
 ssh -p 2222 deploy@SERVER
-sudo /root/audit.sh
+sudo vps-hardening --confirm      # отменяет автооткат
+sudo /root/audit.sh --ssh-audit --lynis
 ```
 
-Переменные: `ADMIN_USER`, `SSH_PORT`, `PUBKEY` (обязательно, без него скрипт не запустится, чтобы не запереть тебя), `ALLOW_PORTS` (по умолчанию `80/tcp 443/tcp`), `WG_PORT`.
+Без конфига тоже можно: `PUBKEY="$(cat /root/admin.pub)" ./harden.sh`.
 
-## Защита от самоблокировки
+## Настройки
 
-- без `PUBKEY` скрипт останавливается;
-- `sshd -t` проверяет конфиг до рестарта;
-- SSH-порт открывается в ufw до включения firewall.
+Все параметры в [`harden.conf.example`](harden.conf.example), их же можно передать через переменные окружения (они важнее файла). Файл конфига **парсится, а не выполняется**: `$(...)` внутри него не сработает.
+
+| Переменная | По умолчанию | Зачем |
+|---|---|---|
+| `PUBKEY` / `PUBKEY_FILE` | обязательно | без ключа скрипт не запустится |
+| `ADMIN_USER` | `deploy` | админ с sudo |
+| `SSH_PORT` | `2222` | меньше шума от ботов в логах |
+| `SSH_ALLOW_FROM` | пусто (все) | CIDR через пробел, например `10.8.0.0/24 203.0.113.10` |
+| `ALLOW_PORTS` | `80/tcp 443/tcp` | публичные порты |
+| `WG_PORT` | пусто | открыть UDP для WireGuard |
+| `BRUTEFORCE` | `fail2ban` | `fail2ban`, `crowdsec` или `none` |
+| `SSH_STRICT_CRYPTO` | `1` | профиль ssh-audit |
+| `SSH_TCP_FORWARDING` | `no` | `local`, если нужны туннели `ssh -L` |
+| `SUDO_NOPASSWD` | `1` | `0`: sudo спрашивает пароль |
+| `SAFETY_TIMEOUT` | `10` | минут до автоотката, `0` = выключить |
+| `UFW_RESET` | `0` | `1`: стереть старые правила ufw (если сменил порт) |
+| `INSTALL_AUDIT_TOOLS` | `0` | поставить `lynis` и `ssh-audit` |
+
+## Как устроено
+
+```
+harden.sh
+ ├─ validate        имя, порты, CIDR, тип и длина ключа
+ ├─ packages        ставит только недостающее
+ ├─ user            deploy + authorized_keys + sudoers (visudo -c)
+ ├─ sshd            drop-in 10-hardening.conf → sshd -t → sshd -T (проверка итога)
+ ├─ firewall        ufw: deny in, limit SSH, нужные порты
+ ├─ bruteforce      fail2ban | crowdsec
+ ├─ updates         unattended-upgrades
+ ├─ sysctl          /etc/sysctl.d/90-hardening.conf
+ └─ restart ssh  →  проверка, что sshd слушает новый порт  →  таймер автоотката
+```
+
+- **Идемпотентность.** Каждый файл пишется, только если содержимое отличается. Повторный запуск с теми же настройками печатает `done: 0 change(s)`, это проверяется в CI.
+- **Drop-in, а не правка `sshd_config`.** sshd берёт первое найденное значение. Файл `10-hardening.conf` сортируется раньше `50-cloud-init.conf`, где облака часто включают `PasswordAuthentication yes`. После записи скрипт читает итоговый конфиг через `sshd -T` и падает, если пароль всё ещё разрешён.
+- **Криптография подбирается под версию OpenSSH.** Список из гайда ssh-audit фильтруется через `ssh -Q`, поэтому один и тот же скрипт работает и на OpenSSH 8.9 (Ubuntu 22.04), и на 10.x.
+- **Бэкапы.** Всё, что скрипт меняет, копируется в `/var/backups/vps-hardening/<время>/` с сохранением владельца и прав.
+
+## Если что-то пошло не так
+
+| Ситуация | Что делать |
+|---|---|
+| Новый вход не работает, старая сессия жива | `sudo vps-hardening --rollback` возвращает файлы, ufw и ssh.socket |
+| Закрыл все сессии и не можешь войти | ничего не делать 10 минут: таймер сам откатит SSH и firewall, потом входи как раньше |
+| Таймер отключён (`SAFETY_TIMEOUT=0`) | веб-консоль провайдера (DigitalOcean: Droplet → Access → Recovery Console), затем `vps-hardening --rollback` |
+| `sshd -t` упал во время запуска | скрипт сам восстановил прежний конфиг, ssh не перезапускался |
+| Сменил `SSH_PORT`, старый порт остался открыт | перезапуск с `UFW_RESET=1` |
+
+Пакеты (ufw, fail2ban) откат не удаляет, только конфиги.
+
+## Модель угроз
+
+**Защищает от:** перебора паролей и ботов, входа под root, старой криптографии SSH, случайно открытых портов (БД, Redis, Docker API, RPC ноды), непропатченных пакетов.
+
+**Не защищает от:** уязвимостей в твоём приложении, утечки приватного ключа (используй ключ с паролем или FIDO2 `ed25519-sk`), компрометации провайдера, DDoS.
+
+**Docker обходит ufw.** Порт, опубликованный через `-p 5432:5432`, открыт всему интернету, даже если ufw его «закрыл» ([документация Docker](https://docs.docker.com/engine/network/packet-filtering-firewalls/)). Публикуй так: `-p 127.0.0.1:5432:5432` или на IP WireGuard. `audit.sh` такие контейнеры находит.
+
+## Проверка: audit.sh
+
+Ничего не меняет. Печатает PASS/WARN/FAIL и выходит с кодом 1, если есть FAIL, так что его можно ставить в cron или CI.
+
+```bash
+sudo ./audit.sh                       # базовые проверки
+sudo ./audit.sh --ssh-audit --lynis   # плюс внешний аудит и Lynis hardening index
+sudo ./audit.sh --quiet               # только проблемы
+```
+
+Что проверяет: итоговый конфиг sshd, политику firewall, fail2ban или CrowdSec, публичные сокеты на опасных портах (5432, 6379, 2375, 8545 и др.), права и проброс `docker.sock`, контейнеры на `0.0.0.0`, лишние UID 0, пустые пароли, автообновления, нужна ли перезагрузка.
+
+## Тесты
+
+```bash
+make lint   # shellcheck
+make test   # bats, без root и без изменений системы
+```
+
+CI (GitHub Actions) на каждом push: shellcheck, bats и настоящий прогон на чистых VM Ubuntu 22.04, 24.04 и 26.04. Там проверяется вход по ключу на новом порту, отказ root и паролю, повторный запуск без изменений и `ssh-audit` без `[fail]`. Как проверить на дроплете DigitalOcean: [docs/testing.md](docs/testing.md).
 
 ## Принципы
 
-Никаких `0.0.0.0/0` просто потому, что так быстрее. Админские сервисы (БД, панели, метрики) слушают только localhost или WireGuard-интерфейс, наружу торчат только 80/443.
+Никаких `0.0.0.0/0` просто потому, что так быстрее. Админские сервисы (БД, панели, метрики, RPC) слушают только localhost или WireGuard, наружу торчат только 80/443. Подробно и с источниками: [docs/best-practices.md](docs/best-practices.md).
 
 ## Дальше
 
-- `wireguard-admin-network` — отдельный админ-контур.
-- `docker-prod-stack` — app/edge, Caddy, Postgres без публичного порта.
+- `wireguard-admin-network`: отдельный админ-контур, после него `SSH_ALLOW_FROM=10.8.0.0/24`.
+- `docker-prod-stack`: app/edge, Caddy, Postgres без публичного порта.
+
+## Лицензия
+
+MIT, см. [LICENSE](LICENSE).
