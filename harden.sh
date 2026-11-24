@@ -1,68 +1,388 @@
 #!/usr/bin/env bash
-# vps-hardening: baseline hardening for a fresh Debian/Ubuntu VPS.
-# Idempotent: safe to run more than once.
+# vps-hardening: baseline hardening for a fresh Debian 12+/Ubuntu 22.04+ VPS.
+#
+# Idempotent: a second run with the same settings changes nothing.
+# Safe by default: refuses to run without an SSH key, validates sshd config
+# before restart, backs up every file it touches and arms an automatic
+# rollback timer that you cancel with --confirm after a successful login.
+#
 # Usage (as root):
-#   ADMIN_USER=deploy SSH_PORT=2222 PUBKEY="ssh-ed25519 AAAA... you@host" ./harden.sh
+#   PUBKEY="ssh-ed25519 AAAA... you@host" ./harden.sh
+#   ./harden.sh --config harden.conf --dry-run
+#   ./harden.sh --confirm     # cancel the rollback timer
+#   ./harden.sh --rollback    # restore the last backup now
 set -euo pipefail
 
-ADMIN_USER="${ADMIN_USER:-deploy}"
-SSH_PORT="${SSH_PORT:-2222}"
-PUBKEY="${PUBKEY:-}"
-ALLOW_PORTS="${ALLOW_PORTS:-80/tcp 443/tcp}"   # public ports besides SSH
-WG_PORT="${WG_PORT:-}"                          # e.g. 51820 to open WireGuard UDP
+VERSION="0.2.0"
+BACKUP_ROOT="${BACKUP_ROOT:-/var/backups/vps-hardening}"
+INSTALL_PATH="/usr/local/sbin/vps-hardening"
+ROLLBACK_UNIT="vps-hardening-rollback"
+SSHD_DROPIN="/etc/ssh/sshd_config.d/10-hardening.conf"
 
-log() { printf '\033[1;32m[harden]\033[0m %s\n' "$*"; }
-die() { printf '\033[1;31m[harden]\033[0m %s\n' "$*" >&2; exit 1; }
+# Settings that may come from the environment or a config file.
+CONFIG_KEYS=(ADMIN_USER PUBKEY PUBKEY_FILE SSH_PORT SSH_ALLOW_FROM ALLOW_PORTS
+  WG_PORT SUDO_NOPASSWD BRUTEFORCE SSH_STRICT_CRYPTO INSTALL_AUDIT_TOOLS
+  UFW_RESET SAFETY_TIMEOUT SSH_TCP_FORWARDING)
 
-[[ $EUID -eq 0 ]] || die "run as root"
-[[ -n "$PUBKEY" ]] || die "PUBKEY is required (refusing to lock you out)"
-command -v apt-get >/dev/null || die "only Debian/Ubuntu supported"
+DRY_RUN=0
+CHANGED=0
+LAST_CHANGED=0
+BACKUP_DIR=""
 
-log "1/6 packages"
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y -qq ufw fail2ban unattended-upgrades sudo curl >/dev/null
+if [[ -t 2 ]]; then C_G=$'\e[1;32m' C_D=$'\e[0;37m' C_Y=$'\e[1;33m' C_R=$'\e[1;31m' C_0=$'\e[0m'
+else C_G="" C_D="" C_Y="" C_R="" C_0=""; fi
+log()  { printf '%s[harden]%s %s\n' "$C_G" "$C_0" "$*"; }
+info() { printf '%s[harden]%s %s\n' "$C_D" "$C_0" "$*"; }
+warn() { printf '%s[harden] WARN:%s %s\n' "$C_Y" "$C_0" "$*" >&2; }
+die()  { printf '%s[harden] ERROR:%s %s\n' "$C_R" "$C_0" "$*" >&2; exit 1; }
 
-log "2/6 admin user '$ADMIN_USER' with key-only access"
-id "$ADMIN_USER" &>/dev/null || adduser --disabled-password --gecos "" "$ADMIN_USER"
-usermod -aG sudo "$ADMIN_USER"
-install -d -m 700 -o "$ADMIN_USER" -g "$ADMIN_USER" "/home/$ADMIN_USER/.ssh"
-AK="/home/$ADMIN_USER/.ssh/authorized_keys"
-touch "$AK"; grep -qxF "$PUBKEY" "$AK" || echo "$PUBKEY" >> "$AK"
-chown "$ADMIN_USER:$ADMIN_USER" "$AK"; chmod 600 "$AK"
-echo "$ADMIN_USER ALL=(ALL) NOPASSWD:ALL" > "/etc/sudoers.d/90-$ADMIN_USER"
-chmod 440 "/etc/sudoers.d/90-$ADMIN_USER"; visudo -cq
+usage() {
+  cat <<USAGE
+vps-hardening $VERSION
 
-log "3/6 sshd: port $SSH_PORT, no root, no passwords"
-install -d /etc/ssh/sshd_config.d
-cat > /etc/ssh/sshd_config.d/10-hardening.conf <<CONF
+Usage: harden.sh [options]
+  -c, --config FILE   read KEY=VALUE settings (environment wins over the file)
+  -n, --dry-run       show what would change, touch nothing (no root needed)
+      --confirm       cancel the automatic rollback timer
+      --rollback      restore files from the latest backup and restart ssh
+  -h, --help          this help
+  -V, --version       print version
+
+Settings (env or config file), see harden.conf.example:
+  ADMIN_USER=deploy  PUBKEY / PUBKEY_FILE (required)  SSH_PORT=2222
+  SSH_ALLOW_FROM=""  ALLOW_PORTS="80/tcp 443/tcp"     WG_PORT=""
+  SUDO_NOPASSWD=1    BRUTEFORCE=fail2ban|crowdsec|none SSH_STRICT_CRYPTO=1
+  INSTALL_AUDIT_TOOLS=0  UFW_RESET=0  SAFETY_TIMEOUT=10 (minutes, 0 = off)
+  SSH_TCP_FORWARDING=no|local|yes (local = allow ssh -L tunnels)
+USAGE
+}
+
+dry() { [[ $DRY_RUN -eq 1 ]]; }
+
+# run CMD...: execute, or only print in dry-run mode.
+run() {
+  if dry; then info "[dry-run] $(printf '%q ' "$@")"; else "$@"; fi
+}
+
+# load_config FILE: parse KEY=VALUE lines without executing the file.
+# Only known keys are accepted; values already set in the environment win.
+load_config() {
+  local file=$1 line key val
+  [[ -r $file ]] || die "config file not readable: $file"
+  while IFS= read -r line || [[ -n $line ]]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    [[ -z $line || $line == \#* ]] && continue
+    [[ $line =~ ^([A-Z_]+)=(.*)$ ]] || die "bad line in $file: $line"
+    key=${BASH_REMATCH[1]} val=${BASH_REMATCH[2]}
+    [[ " ${CONFIG_KEYS[*]} " == *" $key "* ]] || die "unknown setting in $file: $key"
+    val="${val%\"}"; val="${val#\"}"; val="${val%\'}"; val="${val#\'}"
+    [[ -n ${!key+x} ]] && continue
+    printf -v "$key" '%s' "$val"
+  done <"$file"
+}
+
+set_defaults() {
+  ADMIN_USER="${ADMIN_USER:-deploy}"
+  PUBKEY="${PUBKEY:-}"
+  PUBKEY_FILE="${PUBKEY_FILE:-}"
+  SSH_PORT="${SSH_PORT:-2222}"
+  SSH_ALLOW_FROM="${SSH_ALLOW_FROM:-}"
+  ALLOW_PORTS="${ALLOW_PORTS-80/tcp 443/tcp}"
+  WG_PORT="${WG_PORT:-}"
+  SUDO_NOPASSWD="${SUDO_NOPASSWD:-1}"
+  BRUTEFORCE="${BRUTEFORCE:-fail2ban}"
+  SSH_STRICT_CRYPTO="${SSH_STRICT_CRYPTO:-1}"
+  INSTALL_AUDIT_TOOLS="${INSTALL_AUDIT_TOOLS:-0}"
+  UFW_RESET="${UFW_RESET:-0}"
+  SAFETY_TIMEOUT="${SAFETY_TIMEOUT:-10}"
+  SSH_TCP_FORWARDING="${SSH_TCP_FORWARDING:-no}"
+  if [[ -z $PUBKEY && -n $PUBKEY_FILE ]]; then
+    [[ -r $PUBKEY_FILE ]] || die "PUBKEY_FILE not readable: $PUBKEY_FILE"
+    PUBKEY=$(head -n1 "$PUBKEY_FILE")
+  fi
+}
+
+is_port() { [[ $1 =~ ^[0-9]+$ ]] && (( $1 >= 1 && $1 <= 65535 )); }
+is_cidr() { [[ $1 =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$ || $1 =~ ^[0-9a-fA-F:]+(/[0-9]{1,3})?$ ]]; }
+
+validate() {
+  [[ $ADMIN_USER =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "invalid ADMIN_USER: $ADMIN_USER"
+  [[ $ADMIN_USER != root ]] || die "ADMIN_USER must not be root"
+  is_port "$SSH_PORT" || die "invalid SSH_PORT: $SSH_PORT"
+  [[ -z $WG_PORT ]] || is_port "$WG_PORT" || die "invalid WG_PORT: $WG_PORT"
+  local p c
+  for p in $ALLOW_PORTS; do
+    [[ $p =~ ^[0-9]+(:[0-9]+)?/(tcp|udp)$ ]] || die "invalid ALLOW_PORTS entry: $p (use 443/tcp)"
+  done
+  for c in $SSH_ALLOW_FROM; do is_cidr "$c" || die "invalid SSH_ALLOW_FROM entry: $c"; done
+  [[ $BRUTEFORCE =~ ^(fail2ban|crowdsec|none)$ ]] || die "BRUTEFORCE must be fail2ban, crowdsec or none"
+  [[ $SSH_TCP_FORWARDING =~ ^(no|local|yes)$ ]] || die "SSH_TCP_FORWARDING must be no, local or yes"
+  [[ $SAFETY_TIMEOUT =~ ^[0-9]+$ ]] || die "SAFETY_TIMEOUT must be minutes (0 = off)"
+
+  [[ -n $PUBKEY ]] || die "PUBKEY or PUBKEY_FILE is required (refusing to lock you out)"
+  [[ $PUBKEY =~ ^(ssh-ed25519|sk-ssh-ed25519@openssh.com|ssh-rsa|ecdsa-sha2-nistp[0-9]+|sk-ecdsa-sha2-nistp256@openssh.com)\ [A-Za-z0-9+/=]+ ]] \
+    || die "PUBKEY does not look like an OpenSSH public key"
+  if command -v ssh-keygen >/dev/null; then
+    local fp bits
+    fp=$(ssh-keygen -l -f /dev/stdin <<<"$PUBKEY" 2>/dev/null) || die "ssh-keygen rejected PUBKEY"
+    bits=${fp%% *}
+    if [[ $PUBKEY == ssh-rsa* && $SSH_STRICT_CRYPTO == 1 && $bits -lt 3072 ]]; then
+      die "RSA key is $bits bits; strict crypto requires >= 3072 (use ed25519 or SSH_STRICT_CRYPTO=0)"
+    fi
+    info "admin key: $fp"
+  fi
+  if [[ -z $SSH_ALLOW_FROM ]]; then
+    warn "SSH_ALLOW_FROM is empty: SSH port $SSH_PORT will be reachable from any address (rate-limited)."
+    warn "Once WireGuard is up, set SSH_ALLOW_FROM to the VPN subnet, e.g. 10.8.0.0/24."
+  fi
+}
+
+# --- file helpers ------------------------------------------------------------
+
+backup() {
+  local path=$1
+  [[ -n $BACKUP_DIR ]] || return 0
+  if [[ -e $path ]]; then
+    # cp -a keeps owner and mode, so a restore is byte-for-byte
+    if [[ ! -e $BACKUP_DIR$path ]]; then
+      mkdir -p "$(dirname "$BACKUP_DIR$path")"
+      cp -a "$path" "$BACKUP_DIR$path"
+    fi
+  else
+    grep -qxF "$path" "$BACKUP_DIR/created.list" 2>/dev/null || echo "$path" >>"$BACKUP_DIR/created.list"
+  fi
+}
+
+# put_file PATH [MODE] < content. Writes only if content differs.
+# Sets LAST_CHANGED=1 when the file was (or would be) changed.
+put_file() {
+  local path=$1 mode=${2:-644} tmp
+  tmp=$(mktemp)
+  cat >"$tmp"
+  LAST_CHANGED=0
+  if [[ -f $path ]] && cmp -s "$tmp" "$path"; then
+    rm -f "$tmp"; info "unchanged $path"; return 0
+  fi
+  LAST_CHANGED=1
+  if dry; then
+    info "[dry-run] would write $path"
+    if [[ -f $path ]]; then diff -u "$path" "$tmp" | sed 's/^/    /' || true
+    else sed 's/^/    + /' "$tmp"; fi
+    rm -f "$tmp"; return 0
+  fi
+  backup "$path"
+  install -D -m "$mode" "$tmp" "$path"
+  rm -f "$tmp"
+  CHANGED=$((CHANGED + 1))
+  log "wrote $path"
+}
+
+# --- sshd crypto -------------------------------------------------------------
+# Based on the ssh-audit.com Ubuntu 24.04 server guide (GSSAPI entries dropped),
+# plus mlkem768x25519 (post-quantum, OpenSSH 9.9+). Unsupported entries are
+# filtered out for the local OpenSSH version, so one list works on
+# Debian 12/13 and Ubuntu 22.04/24.04.
+KEX_PREF="mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group18-sha512,diffie-hellman-group-exchange-sha256,diffie-hellman-group16-sha512"
+CIPHER_PREF="chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-gcm@openssh.com,aes128-ctr"
+MAC_PREF="hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,umac-128-etm@openssh.com"
+KEYALG_PREF="sk-ssh-ed25519-cert-v01@openssh.com,ssh-ed25519-cert-v01@openssh.com,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com,sk-ssh-ed25519@openssh.com,ssh-ed25519,rsa-sha2-512,rsa-sha2-256"
+CASIG_PREF="sk-ssh-ed25519@openssh.com,ssh-ed25519,rsa-sha2-512,rsa-sha2-256"
+
+# filter_algos QUERY LIST: keep only entries listed by `ssh -Q QUERY`.
+filter_algos() {
+  local query=$1 list=$2 supported a out=()
+  supported=$(ssh -Q "$query" 2>/dev/null) || return 1
+  IFS=, read -ra items <<<"$list"
+  for a in "${items[@]}"; do
+    grep -qxF -- "$a" <<<"$supported" && out+=("$a")
+  done
+  ((${#out[@]})) || return 1
+  (IFS=,; printf '%s\n' "${out[*]}")
+}
+
+openssh_version() { # prints e.g. 9.6
+  ssh -V 2>&1 | sed -nE 's/^OpenSSH_([0-9]+\.[0-9]+).*/\1/p'
+}
+
+version_ge() { [[ $(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1) == "$2" ]]; }
+
+render_sshd_config() {
+  cat <<CONF
+# Managed by vps-hardening $VERSION. Edit harden.conf and re-run instead.
+# sshd uses the first value it finds, and this file sorts before
+# cloud-init's 50-cloud-init.conf, so these settings win.
 Port $SSH_PORT
 PermitRootLogin no
 PasswordAuthentication no
 KbdInteractiveAuthentication no
+PermitEmptyPasswords no
 PubkeyAuthentication yes
 AuthenticationMethods publickey
+AllowUsers $ADMIN_USER
 MaxAuthTries 3
+MaxSessions 4
 LoginGraceTime 20
 X11Forwarding no
 AllowAgentForwarding no
-AllowUsers $ADMIN_USER
+AllowTcpForwarding $SSH_TCP_FORWARDING
+PermitTunnel no
+PermitUserEnvironment no
 ClientAliveInterval 300
 ClientAliveCountMax 2
+LogLevel VERBOSE
 CONF
-sshd -t || die "sshd config invalid, not restarting"
+  [[ $SSH_STRICT_CRYPTO == 1 ]] || return 0
+  local kex ciphers macs keyalg casig ver
+  if ! kex=$(filter_algos kex "$KEX_PREF") \
+    || ! ciphers=$(filter_algos cipher "$CIPHER_PREF") \
+    || ! macs=$(filter_algos mac "$MAC_PREF") \
+    || ! keyalg=$(filter_algos key-sig "$KEYALG_PREF") \
+    || ! casig=$(filter_algos key-sig "$CASIG_PREF"); then
+    warn "cannot query supported algorithms (ssh -Q); skipping strict crypto"
+    return 0
+  fi
+  cat <<CONF
 
-log "4/6 firewall (ufw): deny incoming, allow SSH $SSH_PORT + $ALLOW_PORTS ${WG_PORT:+ + wg $WG_PORT/udp}"
-ufw --force reset >/dev/null
-ufw default deny incoming >/dev/null
-ufw default allow outgoing >/dev/null
-ufw limit "$SSH_PORT/tcp" >/dev/null
-for p in $ALLOW_PORTS; do ufw allow "$p" >/dev/null; done
-[[ -n "$WG_PORT" ]] && ufw allow "$WG_PORT/udp" >/dev/null
-ufw --force enable >/dev/null
+# Crypto: ssh-audit.com hardening guide, filtered for OpenSSH $(openssh_version)
+HostKey /etc/ssh/ssh_host_ed25519_key
+CONF
+  if rsa_hostkey_ok; then echo "HostKey /etc/ssh/ssh_host_rsa_key"; fi
+  cat <<CONF
+KexAlgorithms $kex
+Ciphers $ciphers
+MACs $macs
+HostKeyAlgorithms $keyalg
+PubkeyAcceptedAlgorithms $keyalg
+CASignatureAlgorithms $casig
+CONF
+  ver=$(openssh_version)
+  if [[ -n $ver ]] && version_ge "$ver" 9.1; then echo "RequiredRSASize 3072"; fi
+}
 
-log "5/6 fail2ban for sshd"
-cat > /etc/fail2ban/jail.d/sshd.local <<CONF
+rsa_hostkey_ok() {
+  local f=/etc/ssh/ssh_host_rsa_key.pub bits
+  [[ -r $f ]] || return 1
+  bits=$(ssh-keygen -l -f "$f" 2>/dev/null | awk '{print $1}')
+  [[ -n $bits && $bits -ge 3072 ]]
+}
+
+# --- steps -------------------------------------------------------------------
+
+step_packages() {
+  log "1/7 packages"
+  local pkgs=(ufw unattended-upgrades sudo curl openssh-server)
+  [[ $BRUTEFORCE == fail2ban ]] && pkgs+=(fail2ban python3-systemd)
+  [[ $INSTALL_AUDIT_TOOLS == 1 ]] && pkgs+=(lynis ssh-audit)
+  local missing=() p
+  for p in "${pkgs[@]}"; do
+    dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "install ok installed" || missing+=("$p")
+  done
+  if ((${#missing[@]} == 0)); then info "all packages present"; return 0; fi
+  export DEBIAN_FRONTEND=noninteractive
+  run apt-get update -qq
+  run apt-get install -y -qq "${missing[@]}"
+  dry || CHANGED=$((CHANGED + 1))
+}
+
+step_user() {
+  log "2/7 admin user '$ADMIN_USER' with key-only access"
+  if ! id "$ADMIN_USER" &>/dev/null; then
+    run adduser --disabled-password --gecos "" "$ADMIN_USER"
+    dry || CHANGED=$((CHANGED + 1))
+  fi
+  if ! id -nG "$ADMIN_USER" 2>/dev/null | tr ' ' '\n' | grep -qx sudo; then
+    run usermod -aG sudo "$ADMIN_USER"
+  fi
+  local home ak
+  home=$(getent passwd "$ADMIN_USER" | cut -d: -f6 || true); home=${home:-/home/$ADMIN_USER}
+  ak="$home/.ssh/authorized_keys"
+  run install -d -m 700 -o "$ADMIN_USER" -g "$ADMIN_USER" "$home/.ssh"
+  if ! grep -qxF "$PUBKEY" "$ak" 2>/dev/null; then
+    if dry; then info "[dry-run] would add key to $ak"
+    else
+      backup "$ak"
+      printf '%s\n' "$PUBKEY" >>"$ak"
+      CHANGED=$((CHANGED + 1)); log "added key to $ak"
+    fi
+  fi
+  run chown "$ADMIN_USER:$ADMIN_USER" "$ak"
+  run chmod 600 "$ak"
+
+  if [[ $SUDO_NOPASSWD == 1 ]]; then
+    put_file "/etc/sudoers.d/90-$ADMIN_USER" 440 <<<"$ADMIN_USER ALL=(ALL) NOPASSWD:ALL"
+  else
+    put_file "/etc/sudoers.d/90-$ADMIN_USER" 440 <<<"$ADMIN_USER ALL=(ALL) ALL"
+    warn "SUDO_NOPASSWD=0: set a password for $ADMIN_USER (passwd $ADMIN_USER), SSH stays key-only"
+  fi
+  dry || visudo -cq || die "sudoers check failed"
+}
+
+SSH_CHANGED=0
+step_sshd() {
+  log "3/7 sshd: port $SSH_PORT, key-only, no root, strict crypto=$SSH_STRICT_CRYPTO"
+  if [[ $SSH_STRICT_CRYPTO == 1 && ! -e /etc/ssh/ssh_host_ed25519_key ]]; then
+    run ssh-keygen -q -t ed25519 -N "" -f /etc/ssh/ssh_host_ed25519_key
+  fi
+  put_file "$SSHD_DROPIN" 644 < <(render_sshd_config)
+  SSH_CHANGED=$((SSH_CHANGED | LAST_CHANGED))
+
+  if [[ $SSH_STRICT_CRYPTO == 1 && -r /etc/ssh/moduli ]]; then
+    # drop Diffie-Hellman moduli smaller than 3072 bits (ssh-audit guide)
+    put_file /etc/ssh/moduli 644 < <(awk '$5 >= 3071' /etc/ssh/moduli)
+    SSH_CHANGED=$((SSH_CHANGED | LAST_CHANGED))
+  fi
+
+  dry && return 0
+  install -d -m 755 /run/sshd   # missing when only ssh.socket was used
+  if ! sshd -t; then
+    warn "sshd -t failed, restoring previous config"
+    restore_backup "$BACKUP_DIR"
+    die "sshd config invalid, nothing restarted"
+  fi
+  # Make sure the effective config is what we intended (other drop-ins
+  # or Match blocks could override it).
+  local eff
+  eff=$(sshd -T -C user="$ADMIN_USER",host=localhost,addr=127.0.0.1 2>/dev/null || sshd -T)
+  grep -qx "passwordauthentication no" <<<"$eff" || die "effective PasswordAuthentication is not 'no', check /etc/ssh/sshd_config.d/"
+  grep -qx "permitrootlogin no" <<<"$eff" || die "effective PermitRootLogin is not 'no'"
+  grep -qx "port $SSH_PORT" <<<"$eff" || die "effective Port is not $SSH_PORT"
+}
+
+UFW_CHANGED=0
+step_firewall() {
+  log "4/7 firewall (ufw): deny incoming, SSH $SSH_PORT${SSH_ALLOW_FROM:+ from $SSH_ALLOW_FROM}, ${ALLOW_PORTS:-no public ports}${WG_PORT:+, wg $WG_PORT/udp}"
+  local before
+  before=$(ufw status verbose 2>/dev/null || true)
+  if [[ -n $BACKUP_DIR ]]; then
+    grep -q "^Status: active" <<<"$before" && echo active >"$BACKUP_DIR/ufw.state" || echo inactive >"$BACKUP_DIR/ufw.state"
+  fi
+  if [[ $UFW_RESET == 1 ]]; then run ufw --force reset; fi
+  run ufw default deny incoming
+  run ufw default allow outgoing
+  run ufw logging low
+  local c p
+  if [[ -n $SSH_ALLOW_FROM ]]; then
+    for c in $SSH_ALLOW_FROM; do run ufw limit proto tcp from "$c" to any port "$SSH_PORT" comment ssh; done
+  else
+    run ufw limit "$SSH_PORT/tcp" comment ssh
+  fi
+  for p in $ALLOW_PORTS; do run ufw allow "$p"; done
+  if [[ -n $WG_PORT ]]; then run ufw allow "$WG_PORT/udp" comment wireguard; fi
+  run ufw --force enable
+  if ! dry && [[ $before != "$(ufw status verbose)" ]]; then
+    UFW_CHANGED=1; CHANGED=$((CHANGED + 1))
+  fi
+  if command -v docker >/dev/null; then
+    warn "Docker is installed: ports published with -p bypass ufw. Bind them to 127.0.0.1"
+    warn "or the WireGuard IP (e.g. -p 127.0.0.1:5432:5432), see README."
+  fi
+}
+
+step_bruteforce() {
+  log "5/7 brute-force protection: $BRUTEFORCE"
+  case $BRUTEFORCE in
+    fail2ban)
+      put_file /etc/fail2ban/jail.d/sshd.local 644 <<CONF
 [sshd]
 enabled  = true
 port     = $SSH_PORT
@@ -71,32 +391,197 @@ maxretry = 4
 findtime = 10m
 bantime  = 1h
 bantime.increment = true
+bantime.maxtime   = 1w
 CONF
-systemctl enable --now fail2ban >/dev/null
-systemctl restart fail2ban
+      run systemctl enable --now fail2ban
+      if [[ $LAST_CHANGED == 1 ]]; then run systemctl restart fail2ban; fi
+      ;;
+    crowdsec) install_crowdsec ;;
+    none) warn "no brute-force protection beyond ufw rate limit" ;;
+  esac
+}
 
-log "6/6 unattended security upgrades + sysctl"
-cat > /etc/apt/apt.conf.d/20auto-upgrades <<CONF
+install_crowdsec() {
+  # Official packagecloud repository, as in docs.crowdsec.net (no curl | sh).
+  local key=/etc/apt/keyrings/crowdsec_crowdsec-archive-keyring.gpg
+  local list=/etc/apt/sources.list.d/crowdsec_crowdsec.list
+  if [[ ! -s $key ]]; then
+    run install -d -m 755 /etc/apt/keyrings
+    if dry; then info "[dry-run] would fetch CrowdSec repo key"
+    else curl -fsSL https://packagecloud.io/crowdsec/crowdsec/gpgkey | gpg --dearmor -o "$key"; fi
+  fi
+  put_file "$list" 644 <<<"deb [signed-by=$key] https://packagecloud.io/crowdsec/crowdsec/any any main"
+  local bouncer=crowdsec-firewall-bouncer-iptables
+  iptables -V 2>/dev/null | grep -q nf_tables && bouncer=crowdsec-firewall-bouncer-nftables
+  if ! dpkg-query -W -f='${Status}' crowdsec 2>/dev/null | grep -q "install ok installed"; then
+    run apt-get update -qq
+    run env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq crowdsec "$bouncer"
+    dry || CHANGED=$((CHANGED + 1))
+  fi
+  # CrowdSec reads sshd logs, so a custom SSH port needs no extra config.
+  run systemctl enable --now crowdsec
+}
+
+step_updates() {
+  log "6/7 unattended security upgrades"
+  put_file /etc/apt/apt.conf.d/20auto-upgrades 644 <<'CONF'
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
+APT::Periodic::AutocleanInterval "7";
 CONF
-cat > /etc/sysctl.d/90-hardening.conf <<CONF
+  run systemctl enable --now unattended-upgrades
+}
+
+step_sysctl() {
+  log "7/7 kernel network hardening (sysctl)"
+  # No ip_forward changes here: Docker and WireGuard manage it themselves.
+  put_file /etc/sysctl.d/90-hardening.conf 644 <<'CONF'
 net.ipv4.conf.all.rp_filter = 1
+net.ipv4.conf.default.rp_filter = 1
 net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
 net.ipv6.conf.all.accept_redirects = 0
+net.ipv6.conf.default.accept_redirects = 0
 net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.all.accept_source_route = 0
+net.ipv6.conf.all.accept_source_route = 0
+net.ipv4.conf.all.log_martians = 1
 net.ipv4.icmp_echo_ignore_broadcasts = 1
 net.ipv4.tcp_syncookies = 1
 kernel.kptr_restrict = 2
 kernel.dmesg_restrict = 1
+kernel.yama.ptrace_scope = 1
 CONF
-sysctl --system >/dev/null
+  if [[ $LAST_CHANGED == 1 ]]; then run sysctl --system -q; fi
+}
 
-# Ubuntu 22.10+ uses ssh.socket, which ignores Port in sshd_config
-if systemctl is-active --quiet ssh.socket; then
-  systemctl disable --now ssh.socket >/dev/null 2>&1 || true
-  systemctl enable ssh.service >/dev/null 2>&1 || true
-fi
-systemctl restart ssh 2>/dev/null || systemctl restart sshd
-log "done. KEEP THIS SESSION OPEN and test in a new terminal:"
-log "  ssh -p $SSH_PORT $ADMIN_USER@<server-ip>"
+restart_ssh() {
+  # Ubuntu 22.10+ uses socket activation (ssh.socket), which ignores Port
+  # from sshd_config unless regenerated. Switch to the classic service.
+  if systemctl is-enabled --quiet ssh.socket 2>/dev/null; then
+    [[ -n $BACKUP_DIR ]] && echo enabled >"$BACKUP_DIR/ssh.socket.state"
+    systemctl disable --now ssh.socket >/dev/null 2>&1 || true
+    systemctl enable ssh.service >/dev/null 2>&1 || true
+  fi
+  systemctl restart ssh 2>/dev/null || systemctl restart sshd
+  for _ in 1 2 3 4 5; do
+    ss -ltnH "sport = :$SSH_PORT" | grep -q . && return 0
+    sleep 1
+  done
+  warn "sshd is not listening on $SSH_PORT, rolling back"
+  restore_backup "$BACKUP_DIR"
+  die "rollback done, check: journalctl -u ssh"
+}
+
+# --- safety timer & rollback ----------------------------------------------------
+
+arm_safety_timer() {
+  [[ $SAFETY_TIMEOUT -gt 0 ]] || { warn "SAFETY_TIMEOUT=0: no automatic rollback"; return 0; }
+  command -v systemd-run >/dev/null || { warn "systemd-run not found, no automatic rollback"; return 0; }
+  install -m 755 "$(readlink -f "$0")" "$INSTALL_PATH"
+  systemctl stop "$ROLLBACK_UNIT.timer" >/dev/null 2>&1 || true
+  systemctl reset-failed "$ROLLBACK_UNIT.service" >/dev/null 2>&1 || true
+  systemd-run --quiet --unit="$ROLLBACK_UNIT" --on-active="${SAFETY_TIMEOUT}m" \
+    "$INSTALL_PATH" --rollback "$BACKUP_DIR"
+  log "safety timer armed: in $SAFETY_TIMEOUT min SSH and firewall changes are rolled back"
+  log "unless you log in from a NEW terminal and run:  sudo $INSTALL_PATH --confirm"
+}
+
+confirm() {
+  [[ $EUID -eq 0 ]] || die "run as root"
+  if systemctl stop "$ROLLBACK_UNIT.timer" 2>/dev/null; then
+    log "rollback timer cancelled, changes are permanent"
+  else
+    info "no active rollback timer"
+  fi
+}
+
+latest_backup() {
+  find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort | tail -n1
+}
+
+restore_backup() {
+  local dir=${1:-} f rel
+  [[ -n $dir && -d $dir ]] || die "no backup directory to restore"
+  log "restoring from $dir"
+  if [[ -f $dir/created.list ]]; then
+    while IFS= read -r f; do [[ -n $f ]] && rm -f -- "$f" && info "removed $f"; done <"$dir/created.list"
+  fi
+  while IFS= read -r -d '' f; do
+    rel=${f#"$dir"}
+    case $rel in /created.list|/ufw.state|/ssh.socket.state) continue ;; esac
+    cp -a "$f" "$rel"
+    info "restored $rel"
+  done < <(find "$dir" -type f -print0)
+  if [[ $(cat "$dir/ufw.state" 2>/dev/null) == inactive ]]; then
+    ufw --force disable >/dev/null 2>&1 || true; info "ufw disabled (was inactive before)"
+  fi
+  if [[ $(cat "$dir/ssh.socket.state" 2>/dev/null) == enabled ]]; then
+    systemctl disable ssh.service >/dev/null 2>&1 || true
+    systemctl enable --now ssh.socket >/dev/null 2>&1 || true
+  fi
+  if sshd -t; then systemctl restart ssh 2>/dev/null || systemctl restart sshd || true; fi
+  log "restore complete"
+}
+
+# --- main ----------------------------------------------------------------------
+
+main() {
+  local config="" action=apply rollback_dir=""
+  while (($#)); do
+    case $1 in
+      -c|--config) config=${2:?--config needs a file}; shift ;;
+      -n|--dry-run) DRY_RUN=1 ;;
+      --confirm) action=confirm ;;
+      --rollback) action=rollback; if [[ ${2:-} == /* ]]; then rollback_dir=$2; shift; fi ;;
+      -h|--help) usage; exit 0 ;;
+      -V|--version) echo "$VERSION"; exit 0 ;;
+      *) usage >&2; die "unknown option: $1" ;;
+    esac
+    shift
+  done
+
+  case $action in
+    confirm) confirm; return ;;
+    rollback)
+      [[ $EUID -eq 0 ]] || die "run as root"
+      systemctl stop "$ROLLBACK_UNIT.timer" >/dev/null 2>&1 || true
+      restore_backup "${rollback_dir:-$(latest_backup)}"; return ;;
+  esac
+
+  [[ -n $config ]] && load_config "$config"
+  set_defaults
+  validate
+  command -v apt-get >/dev/null || die "only Debian/Ubuntu are supported"
+  if dry; then
+    warn "dry-run: nothing will be changed"
+  else
+    [[ $EUID -eq 0 ]] || die "run as root (or use --dry-run)"
+    BACKUP_DIR="$BACKUP_ROOT/$(date +%Y%m%d-%H%M%S)"
+    install -d -m 700 "$BACKUP_DIR"
+    info "backups: $BACKUP_DIR"
+  fi
+
+  step_packages
+  step_user
+  step_sshd
+  step_firewall
+  step_bruteforce
+  step_updates
+  step_sysctl
+
+  if dry; then log "dry-run finished"; return 0; fi
+  if [[ $SSH_CHANGED == 1 ]]; then restart_ssh; fi
+  if [[ $SSH_CHANGED == 1 || $UFW_CHANGED == 1 ]]; then arm_safety_timer; fi
+  # nothing changed: drop the backup dir so --rollback picks a meaningful one
+  if [[ $CHANGED -eq 0 ]]; then rm -rf -- "$BACKUP_DIR"; fi
+
+  log "done: $CHANGED change(s)."
+  if [[ $SSH_CHANGED == 1 ]]; then
+    log "KEEP THIS SESSION OPEN and test in a new terminal:"
+    log "  ssh -p $SSH_PORT $ADMIN_USER@<server-ip>"
+  fi
+}
+
+# Allow `source harden.sh` in tests without running anything.
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi
