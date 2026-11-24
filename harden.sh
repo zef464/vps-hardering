@@ -483,8 +483,7 @@ arm_safety_timer() {
   systemctl reset-failed "$ROLLBACK_UNIT.service" >/dev/null 2>&1 || true
   systemd-run --quiet --unit="$ROLLBACK_UNIT" --on-active="${SAFETY_TIMEOUT}m" \
     "$INSTALL_PATH" --rollback "$BACKUP_DIR"
-  log "safety timer armed: in $SAFETY_TIMEOUT min SSH and firewall changes are rolled back"
-  log "unless you log in from a NEW terminal and run:  sudo $INSTALL_PATH --confirm"
+  info "rollback timer armed ($SAFETY_TIMEOUT min)"
 }
 
 confirm() {
@@ -560,6 +559,9 @@ main() {
     BACKUP_DIR="$BACKUP_ROOT/$(date +%Y%m%d-%H%M%S)"
     install -d -m 700 "$BACKUP_DIR"
     info "backups: $BACKUP_DIR"
+    # Arm the rollback BEFORE anything that could cut access (ufw, sshd),
+    # so even a crash mid-run is undone automatically.
+    arm_safety_timer
   fi
 
   step_packages
@@ -572,7 +574,13 @@ main() {
 
   if dry; then log "dry-run finished"; return 0; fi
   if [[ $SSH_CHANGED == 1 ]]; then restart_ssh; fi
-  if [[ $SSH_CHANGED == 1 || $UFW_CHANGED == 1 ]]; then arm_safety_timer; fi
+  if [[ $SSH_CHANGED == 0 && $UFW_CHANGED == 0 ]]; then
+    # nothing that can lock you out changed: no need to wait for --confirm
+    systemctl stop "$ROLLBACK_UNIT.timer" >/dev/null 2>&1 || true
+  elif [[ $SAFETY_TIMEOUT -gt 0 ]]; then
+    log "safety timer: in $SAFETY_TIMEOUT min SSH/firewall changes roll back automatically"
+    log "unless you log in from a NEW terminal and run:  sudo $INSTALL_PATH --confirm"
+  fi
   # nothing changed: drop the backup dir so --rollback picks a meaningful one
   if [[ $CHANGED -eq 0 ]]; then rm -rf -- "$BACKUP_DIR"; fi
 
