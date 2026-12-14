@@ -69,7 +69,7 @@ sudo /root/audit.sh --ssh-audit --lynis
 harden.sh
  ├─ validate        имя, порты, CIDR, тип и длина ключа
  ├─ packages        ставит только недостающее
- ├─ user            deploy + authorized_keys + sudoers (visudo -c)
+ ├─ user            deploy + authorized_keys + sudoers (visudo -cf)
  ├─ sshd            drop-in 10-hardening.conf → sshd -t → sshd -T (проверка итога)
  ├─ firewall        ufw: deny in, limit SSH, нужные порты
  ├─ bruteforce      fail2ban | crowdsec
@@ -79,6 +79,7 @@ harden.sh
 ```
 
 - **Идемпотентность.** Каждый файл пишется, только если содержимое отличается. Повторный запуск с теми же настройками печатает `done: 0 change(s)`, это проверяется в CI.
+- **sudoers.** Строка `ALL=(ALL:ALL)` — её принимают и классический sudo, и sudo-rs (Ubuntu 25.10+, по умолчанию в 26.04). Файл всегда `root:root` и `0440`. Проверяется только он (`visudo -cf`, а если стоит оригинальный sudo — `visudo.ws`). Голый `visudo -c` на 22.04/24.04 смотрит весь `/etc/sudoers.d` и падает, если чужой файл не `0440`; `visudo` из sudo-rs эти файлы не проверяет, поэтому 26.04 раньше проходил, а 22.04 и 24.04 — нет.
 - **Drop-in, а не правка `sshd_config`.** sshd берёт первое найденное значение. Файл `10-hardening.conf` сортируется раньше `50-cloud-init.conf`, где облака часто включают `PasswordAuthentication yes`. После записи скрипт читает итоговый конфиг через `sshd -T` и падает, если пароль всё ещё разрешён.
 - **Криптография подбирается под версию OpenSSH.** Список из гайда ssh-audit фильтруется через `ssh -Q`, поэтому один и тот же скрипт работает и на OpenSSH 8.9 (Ubuntu 22.04), и на 10.x.
 - **Бэкапы.** Всё, что скрипт меняет, копируется в `/var/backups/vps-hardening/<время>/` с сохранением владельца и прав.
