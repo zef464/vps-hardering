@@ -1,6 +1,6 @@
 # vps-hardening
 
-[![ci](https://github.com/OWNER/vps-hardening/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/vps-hardening/actions/workflows/ci.yml)
+[![ci](https://github.com/zef464/vps-hardering/actions/workflows/ci.yml/badge.svg)](https://github.com/zef464/vps-hardering/actions/workflows/ci.yml)
 
 Базовое закрытие свежего Debian/Ubuntu VPS одним скриптом: вход только по ключу, firewall «всё закрыто по умолчанию», защита от брутфорса, автообновления безопасности, криптография SSH по профилю [ssh-audit](https://www.ssh-audit.com/hardening_guides.html).
 
