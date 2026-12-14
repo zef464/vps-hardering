@@ -81,6 +81,47 @@ find_sshd() {
   [ "$output" = "aes256-ctr" ]
 }
 
+@test "sudoers rule is the form both sudo and sudo-rs accept" {
+  run bash -c 'source "$H"; sudoers_rule deploy 1; sudoers_rule ops 0'
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "deploy ALL=(ALL:ALL) NOPASSWD:ALL" ]
+  [ "${lines[1]}" = "ops ALL=(ALL:ALL) ALL" ]
+}
+
+@test "sudoers check forces 0440 root:root and checks only that file" {
+  run bash -c '
+    d="$BATS_TEST_TMPDIR/bin"
+    mkdir -p "$d"
+    cat >"$d/chown" <<EOF
+#!/bin/sh
+printf "%s\n" "chown \$*" >>"$BATS_TEST_TMPDIR/calls"
+exit 0
+EOF
+    cat >"$d/chmod" <<EOF
+#!/bin/sh
+printf "%s\n" "chmod \$*" >>"$BATS_TEST_TMPDIR/calls"
+exit 0
+EOF
+    cat >"$d/visudo" <<EOF
+#!/bin/sh
+printf "%s\n" "visudo \$*" >>"$BATS_TEST_TMPDIR/calls"
+exit 0
+EOF
+    chmod +x "$d/chown" "$d/chmod" "$d/visudo"
+    export PATH="$d:$PATH"
+    source "$H"
+    f="$BATS_TEST_TMPDIR/90-deploy"
+    printf "%s\n" "deploy ALL=(ALL:ALL) NOPASSWD:ALL" >"$f"
+    check_sudoers "$f"
+    cat "$BATS_TEST_TMPDIR/calls"
+  '
+  [ "$status" -eq 0 ]
+  [[ $output == *"chown root:root"* ]]
+  [[ $output == *"chmod 0440"* ]]
+  [[ $output == *"visudo -cf"* ]]
+  [[ $output != *"visudo -c "* && $output != *"visudo -cq"* ]]
+}
+
 @test "put_file is idempotent" {
   run bash -c '
     source "$H"

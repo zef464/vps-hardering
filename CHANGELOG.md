@@ -2,6 +2,11 @@
 
 Формат: [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версии по [SemVer](https://semver.org/lang/ru/).
 
+## [0.2.1] - 2026-12-14
+
+### Исправлено
+- sudoers на Ubuntu 22.04/24.04. `visudo -c` у классического sudo проверяет каждый файл в `/etc/sudoers.d` и завершается с ошибкой, если чужой drop-in не `0440` и не `root:root`. С Ubuntu 25.10 `visudo` — это sudo-rs: он смотрит только `/etc/sudoers`, поэтому 26.04 проходил. Теперь проверяется только наш файл (`visudo -cf`, при наличии — `visudo.ws`), права принудительно `0440` `root:root`, правило в форме `ALL=(ALL:ALL)`, которую понимают оба sudo.
+
 ## [0.2.0] - 2026-11-24
 
 ### Добавлено
