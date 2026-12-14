@@ -13,7 +13,7 @@
 #   ./harden.sh --rollback    # restore the last backup now
 set -euo pipefail
 
-VERSION="0.2.0"
+VERSION="0.2.1"
 BACKUP_ROOT="${BACKUP_ROOT:-/var/backups/vps-hardening}"
 INSTALL_PATH="/usr/local/sbin/vps-hardening"
 ROLLBACK_UNIT="vps-hardening-rollback"
@@ -266,6 +266,49 @@ rsa_hostkey_ok() {
   [[ -n $bits && $bits -ge 3072 ]]
 }
 
+# sudoers_rule USER 0|1
+# ALL=(ALL:ALL) is the form both the original sudo and sudo-rs accept.
+# sudo-rs (Ubuntu 25.10+, the default on 26.04) parses a subset of sudoers.
+sudoers_rule() {
+  local user=$1 nopasswd=$2
+  if [[ $nopasswd == 1 ]]; then
+    printf '%s ALL=(ALL:ALL) NOPASSWD:ALL\n' "$user"
+  else
+    printf '%s ALL=(ALL:ALL) ALL\n' "$user"
+  fi
+}
+
+# visudo that parses one drop-in. On Ubuntu 25.10+ /usr/bin/visudo is sudo-rs:
+# `visudo -c` checks only /etc/sudoers and ignores /etc/sudoers.d, and -q is a
+# no-op. The original binary is visudo.ws and still checks the file given
+# with -f. On 22.04/24.04 there is no visudo.ws; `visudo -c` without -f also
+# checks every other drop-in and exits 1 when one of them is not mode 0440
+# owned by root:root (common on cloud and CI images). -f limits the check
+# to the file this script just wrote.
+visudo_for_dropin() {
+  local bin
+  # visudo.ws is the original sudo once Ubuntu points `visudo` at sudo-rs.
+  if bin=$(command -v visudo.ws 2>/dev/null); then
+    printf '%s\n' "$bin"
+  elif bin=$(command -v visudo 2>/dev/null); then
+    printf '%s\n' "$bin"
+  else
+    return 1
+  fi
+}
+
+# check_sudoers PATH: root:root and mode 0440, then syntax-check that file.
+check_sudoers() {
+  local file=$1 bin out
+  chown root:root "$file"
+  chmod 0440 "$file"
+  bin=$(visudo_for_dropin) || die "visudo not found; cannot check $file"
+  if ! out=$("$bin" -cf "$file" 2>&1); then
+    [[ -n $out ]] && printf '%s\n' "$out" >&2
+    die "sudoers check failed for $file"
+  fi
+}
+
 # --- steps -------------------------------------------------------------------
 
 step_packages() {
@@ -293,7 +336,7 @@ step_user() {
   if ! id -nG "$ADMIN_USER" 2>/dev/null | tr ' ' '\n' | grep -qx sudo; then
     run usermod -aG sudo "$ADMIN_USER"
   fi
-  local home ak
+  local home ak sudoers rule
   home=$(getent passwd "$ADMIN_USER" | cut -d: -f6 || true); home=${home:-/home/$ADMIN_USER}
   ak="$home/.ssh/authorized_keys"
   run install -d -m 700 -o "$ADMIN_USER" -g "$ADMIN_USER" "$home/.ssh"
@@ -308,13 +351,15 @@ step_user() {
   run chown "$ADMIN_USER:$ADMIN_USER" "$ak"
   run chmod 600 "$ak"
 
+  sudoers="/etc/sudoers.d/90-$ADMIN_USER"
   if [[ $SUDO_NOPASSWD == 1 ]]; then
-    put_file "/etc/sudoers.d/90-$ADMIN_USER" 440 <<<"$ADMIN_USER ALL=(ALL) NOPASSWD:ALL"
+    rule=$(sudoers_rule "$ADMIN_USER" 1)
   else
-    put_file "/etc/sudoers.d/90-$ADMIN_USER" 440 <<<"$ADMIN_USER ALL=(ALL) ALL"
+    rule=$(sudoers_rule "$ADMIN_USER" 0)
     warn "SUDO_NOPASSWD=0: set a password for $ADMIN_USER (passwd $ADMIN_USER), SSH stays key-only"
   fi
-  dry || visudo -cq || die "sudoers check failed"
+  put_file "$sudoers" 440 <<<"$rule"
+  dry || check_sudoers "$sudoers"
 }
 
 SSH_CHANGED=0
