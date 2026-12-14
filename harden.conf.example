@@ -1,0 +1,49 @@
+# vps-hardening config. Copy to harden.conf, edit, run:
+#   sudo ./harden.sh --config harden.conf --dry-run   # look first
+#   sudo ./harden.sh --config harden.conf
+# Plain KEY=VALUE only: the file is parsed, never executed.
+# Environment variables override values from this file.
+
+# Admin user that gets SSH access and sudo.
+ADMIN_USER=deploy
+
+# Your public key (one line) or a path to it. Required.
+PUBKEY_FILE=/root/admin.pub
+# PUBKEY="ssh-ed25519 AAAA... you@laptop"
+
+# Non-standard SSH port: not security by itself, but far less bot noise.
+SSH_PORT=2222
+
+# Who may reach SSH. Empty = any address (rate-limited by ufw).
+# After WireGuard is up, set the VPN subnet and an emergency IP:
+# SSH_ALLOW_FROM="10.8.0.0/24 203.0.113.10"
+SSH_ALLOW_FROM=
+
+# Public ports besides SSH. Empty for a purely internal host.
+ALLOW_PORTS="80/tcp 443/tcp"
+
+# Open WireGuard UDP port (empty = closed).
+WG_PORT=
+
+# ssh -L tunnels: no | local | yes
+SSH_TCP_FORWARDING=no
+
+# 1 = passwordless sudo for the key-only admin user (convenient for
+# automation). 0 = sudo asks for a password, set it with `passwd`.
+SUDO_NOPASSWD=1
+
+# fail2ban (local, simple) | crowdsec (shared blocklists) | none
+BRUTEFORCE=fail2ban
+
+# 1 = ssh-audit.com crypto profile (KEX/ciphers/MACs, RSA >= 3072).
+SSH_STRICT_CRYPTO=1
+
+# 1 = also install lynis and ssh-audit for ./audit.sh --lynis --ssh-audit
+INSTALL_AUDIT_TOOLS=0
+
+# 1 = wipe all existing ufw rules first (use when you changed SSH_PORT).
+UFW_RESET=0
+
+# Minutes until SSH/firewall changes roll back automatically unless you
+# run `sudo vps-hardening --confirm` from a new session. 0 = off.
+SAFETY_TIMEOUT=10
