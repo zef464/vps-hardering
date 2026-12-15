@@ -56,6 +56,9 @@ jobs:
   smoke:
     needs: [lint, unit]
     runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
