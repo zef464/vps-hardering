@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# vps-hardening: baseline hardening for a fresh Debian 12+/Ubuntu 22.04+ VPS.
+# vps-hardening: baseline hardening for a fresh VPS.
+# Debian/Ubuntu and the Fedora family (Fedora, RHEL, CentOS, Rocky, Alma).
+# The OS is read from /etc/os-release once; later steps use that profile.
 #
 # Idempotent: a second run with the same settings changes nothing.
 # Safe by default: refuses to run without an SSH key, validates sshd config
@@ -13,7 +15,7 @@
 #   ./harden.sh --rollback    # restore the last backup now
 set -euo pipefail
 
-VERSION="0.2.1"
+VERSION="0.3.0"
 BACKUP_ROOT="${BACKUP_ROOT:-/var/backups/vps-hardening}"
 INSTALL_PATH="/usr/local/sbin/vps-hardening"
 ROLLBACK_UNIT="vps-hardening-rollback"
@@ -28,6 +30,12 @@ DRY_RUN=0
 CHANGED=0
 LAST_CHANGED=0
 BACKUP_DIR=""
+
+# Filled by apply_os_profile before any step runs.
+OS_ID=""
+OS_FAMILY=""
+SUDO_GROUP=""
+SSH_SERVICE=""
 
 if [[ -t 2 ]]; then C_G=$'\e[1;32m' C_D=$'\e[0;37m' C_Y=$'\e[1;33m' C_R=$'\e[1;31m' C_0=$'\e[0m'
 else C_G="" C_D="" C_Y="" C_R="" C_0=""; fi
@@ -54,6 +62,7 @@ Settings (env or config file), see harden.conf.example:
   SUDO_NOPASSWD=1    BRUTEFORCE=fail2ban|crowdsec|none SSH_STRICT_CRYPTO=1
   INSTALL_AUDIT_TOOLS=0  UFW_RESET=0  SAFETY_TIMEOUT=10 (minutes, 0 = off)
   SSH_TCP_FORWARDING=no|local|yes (local = allow ssh -L tunnels)
+  UFW_RESET=1 clears ufw rules, or the firewalld drop zone on Fedora/RHEL.
 USAGE
 }
 
@@ -266,6 +275,72 @@ rsa_hostkey_ok() {
   [[ -n $bits && $bits -ge 3072 ]]
 }
 
+# apply_os_profile ID
+# One place that decides how this OS differs. Call it before the steps.
+apply_os_profile() {
+  local id=${1:?}
+  OS_ID=$id
+  case "$OS_ID" in
+    ubuntu|debian)
+      OS_FAMILY=debian
+      SUDO_GROUP=sudo
+      SSH_SERVICE=ssh
+      ;;
+    fedora|rhel|centos|rocky|almalinux)
+      OS_FAMILY=fedora
+      SUDO_GROUP=wheel
+      SSH_SERVICE=sshd
+      ;;
+    *)
+      die "Unsupported OS: $OS_ID"
+      ;;
+  esac
+}
+
+detect_os() {
+  local id
+  [[ -r /etc/os-release ]] || die "cannot read /etc/os-release"
+  # shellcheck disable=SC1091
+  id=$(. /etc/os-release && printf '%s\n' "$ID")
+  [[ -n $id ]] || die "cannot read /etc/os-release"
+  apply_os_profile "$id"
+  info "OS: $OS_ID ($OS_FAMILY), admin group $SUDO_GROUP, ssh service $SSH_SERVICE"
+}
+
+pkg_installed() {
+  case $OS_FAMILY in
+    debian) dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q "install ok installed" ;;
+    fedora) rpm -q "$1" >/dev/null 2>&1 ;;
+    *) die "Unsupported OS: ${OS_ID:-unknown}" ;;
+  esac
+}
+
+pkg_install() {
+  (( $# )) || return 0
+  case $OS_FAMILY in
+    debian)
+      export DEBIAN_FRONTEND=noninteractive
+      run apt-get update -qq
+      run apt-get install -y -qq "$@"
+      ;;
+    fedora)
+      run dnf install -y "$@"
+      ;;
+    *) die "Unsupported OS: ${OS_ID:-unknown}" ;;
+  esac
+}
+
+# firewall-cmd exits 11 and prints ALREADY_ENABLED when the rule is present.
+fw_cmd() {
+  if dry; then info "[dry-run] $(printf '%q ' firewall-cmd "$@")"; return 0; fi
+  local out rc=0
+  out=$(firewall-cmd "$@" 2>&1) || rc=$?
+  if [[ $rc -eq 0 || $rc -eq 11 ]]; then return 0; fi
+  if grep -q 'ALREADY_ENABLED\|ZONE_ALREADY_SET' <<<"$out"; then return 0; fi
+  printf '%s\n' "$out" >&2
+  return "$rc"
+}
+
 # sudoers_rule USER 0|1
 # ALL=(ALL:ALL) is the form both the original sudo and sudo-rs accept.
 # sudo-rs (Ubuntu 25.10+, the default on 26.04) parses a subset of sudoers.
@@ -312,29 +387,44 @@ check_sudoers() {
 # --- steps -------------------------------------------------------------------
 
 step_packages() {
-  log "1/7 packages"
-  local pkgs=(ufw unattended-upgrades sudo curl openssh-server)
+  log "1/7 packages ($OS_FAMILY)"
+  local pkgs=() missing=() p installed=0
+  case $OS_FAMILY in
+    debian) pkgs=(ufw unattended-upgrades sudo curl openssh-server) ;;
+    fedora) pkgs=(firewalld dnf-automatic sudo curl openssh-server) ;;
+  esac
   [[ $BRUTEFORCE == fail2ban ]] && pkgs+=(fail2ban python3-systemd)
   [[ $INSTALL_AUDIT_TOOLS == 1 ]] && pkgs+=(lynis ssh-audit)
-  local missing=() p
+  # fail2ban on RHEL clones lives in EPEL, not in the base repos.
+  if [[ $OS_FAMILY == fedora && $OS_ID != fedora && $BRUTEFORCE == fail2ban ]]; then
+    if ! pkg_installed epel-release; then
+      pkg_install epel-release
+      installed=1
+    fi
+  fi
   for p in "${pkgs[@]}"; do
-    dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "install ok installed" || missing+=("$p")
+    pkg_installed "$p" || missing+=("$p")
   done
-  if ((${#missing[@]} == 0)); then info "all packages present"; return 0; fi
-  export DEBIAN_FRONTEND=noninteractive
-  run apt-get update -qq
-  run apt-get install -y -qq "${missing[@]}"
+  if ((${#missing[@]})); then
+    pkg_install "${missing[@]}"
+    installed=1
+  fi
+  if ((installed == 0)); then info "all packages present"; return 0; fi
   dry || CHANGED=$((CHANGED + 1))
 }
 
 step_user() {
   log "2/7 admin user '$ADMIN_USER' with key-only access"
   if ! id "$ADMIN_USER" &>/dev/null; then
-    run adduser --disabled-password --gecos "" "$ADMIN_USER"
+    case $OS_FAMILY in
+      debian) run adduser --disabled-password --gecos "" "$ADMIN_USER" ;;
+      fedora) run useradd --create-home --user-group --shell /bin/bash --comment "" "$ADMIN_USER"
+              dry || passwd -l "$ADMIN_USER" >/dev/null ;;
+    esac
     dry || CHANGED=$((CHANGED + 1))
   fi
-  if ! id -nG "$ADMIN_USER" 2>/dev/null | tr ' ' '\n' | grep -qx sudo; then
-    run usermod -aG sudo "$ADMIN_USER"
+  if ! id -nG "$ADMIN_USER" 2>/dev/null | tr ' ' '\n' | grep -qx "$SUDO_GROUP"; then
+    run usermod -aG "$SUDO_GROUP" "$ADMIN_USER"
   fi
   local home ak sudoers rule
   home=$(getent passwd "$ADMIN_USER" | cut -d: -f6 || true); home=${home:-/home/$ADMIN_USER}
@@ -395,7 +485,18 @@ step_sshd() {
 
 UFW_CHANGED=0
 step_firewall() {
-  log "4/7 firewall (ufw): deny incoming, SSH $SSH_PORT${SSH_ALLOW_FROM:+ from $SSH_ALLOW_FROM}, ${ALLOW_PORTS:-no public ports}${WG_PORT:+, wg $WG_PORT/udp}"
+  log "4/7 firewall ($OS_FAMILY): deny incoming, SSH $SSH_PORT${SSH_ALLOW_FROM:+ from $SSH_ALLOW_FROM}, ${ALLOW_PORTS:-no public ports}${WG_PORT:+, wg $WG_PORT/udp}"
+  case $OS_FAMILY in
+    debian) step_firewall_debian ;;
+    fedora) step_firewall_fedora ;;
+  esac
+  if command -v docker >/dev/null; then
+    warn "Docker is installed: ports published with -p bypass the host firewall. Bind them to 127.0.0.1"
+    warn "or the WireGuard IP (e.g. -p 127.0.0.1:5432:5432), see README."
+  fi
+}
+
+step_firewall_debian() {
   local before
   before=$(ufw status verbose 2>/dev/null || true)
   if [[ -n $BACKUP_DIR ]]; then
@@ -417,10 +518,61 @@ step_firewall() {
   if ! dry && [[ $before != "$(ufw status verbose)" ]]; then
     UFW_CHANGED=1; CHANGED=$((CHANGED + 1))
   fi
-  if command -v docker >/dev/null; then
-    warn "Docker is installed: ports published with -p bypass ufw. Bind them to 127.0.0.1"
-    warn "or the WireGuard IP (e.g. -p 127.0.0.1:5432:5432), see README."
+}
+
+# firewalld has no "limit" like ufw. A rich rule with limit value=6/m is the
+# same idea: the drop zone rejects everything that was not explicitly allowed.
+step_firewall_fedora() {
+  local before="" c p family rule
+  if ! dry && systemctl is-active --quiet firewalld; then
+    before=$(firewall-cmd --permanent --zone=drop --list-all 2>/dev/null || true)
+    before+=$'\n'"zone=$(firewall-cmd --get-default-zone 2>/dev/null || true)"
   fi
+  if [[ -n $BACKUP_DIR ]]; then
+    if systemctl is-active --quiet firewalld 2>/dev/null; then
+      echo active >"$BACKUP_DIR/fw.state"
+      firewall-cmd --get-default-zone >"$BACKUP_DIR/fw.zone" 2>/dev/null || true
+    else
+      echo inactive >"$BACKUP_DIR/fw.state"
+    fi
+  fi
+  run systemctl enable --now firewalld
+  if [[ $UFW_RESET == 1 ]]; then reset_firewalld_drop; fi
+  fw_cmd --permanent --set-default-zone=drop
+  if [[ -n $SSH_ALLOW_FROM ]]; then
+    for c in $SSH_ALLOW_FROM; do
+      family=ipv4
+      if [[ $c == *:* ]]; then family=ipv6; fi
+      rule="rule family=\"${family}\" source address=\"${c}\" port port=\"${SSH_PORT}\" protocol=\"tcp\" accept limit value=\"6/m\""
+      fw_cmd --permanent --zone=drop --add-rich-rule="$rule"
+    done
+  else
+    rule="rule port port=\"${SSH_PORT}\" protocol=\"tcp\" accept limit value=\"6/m\""
+    fw_cmd --permanent --zone=drop --add-rich-rule="$rule"
+  fi
+  for p in $ALLOW_PORTS; do fw_cmd --permanent --zone=drop --add-port="$p"; done
+  if [[ -n $WG_PORT ]]; then fw_cmd --permanent --zone=drop --add-port="${WG_PORT}/udp"; fi
+  if dry; then return 0; fi
+  firewall-cmd --reload >/dev/null
+  local after
+  after=$(firewall-cmd --permanent --zone=drop --list-all 2>/dev/null || true)
+  after+=$'\n'"zone=$(firewall-cmd --get-default-zone 2>/dev/null || true)"
+  if [[ $before != "$after" ]]; then
+    UFW_CHANGED=1; CHANGED=$((CHANGED + 1))
+  fi
+}
+
+reset_firewalld_drop() {
+  if dry; then info "[dry-run] would clear firewalld drop zone ports and rich rules"; return 0; fi
+  local p r
+  while read -r p; do
+    [[ -n $p ]] || continue
+    firewall-cmd --permanent --zone=drop --remove-port="$p" >/dev/null || true
+  done < <(firewall-cmd --permanent --zone=drop --list-ports 2>/dev/null | tr ' ' '\n')
+  while read -r r; do
+    [[ -n $r ]] || continue
+    firewall-cmd --permanent --zone=drop --remove-rich-rule="$r" >/dev/null || true
+  done < <(firewall-cmd --permanent --zone=drop --list-rich-rules 2>/dev/null)
 }
 
 step_bruteforce() {
@@ -441,8 +593,11 @@ CONF
       run systemctl enable --now fail2ban
       if [[ $LAST_CHANGED == 1 ]]; then run systemctl restart fail2ban; fi
       ;;
-    crowdsec) install_crowdsec ;;
-    none) warn "no brute-force protection beyond ufw rate limit" ;;
+    crowdsec)
+      [[ $OS_FAMILY == debian ]] || die "CrowdSec install is implemented for Debian/Ubuntu only; use BRUTEFORCE=fail2ban"
+      install_crowdsec
+      ;;
+    none) warn "no brute-force protection beyond the firewall rate limit" ;;
   esac
 }
 
@@ -469,12 +624,29 @@ install_crowdsec() {
 
 step_updates() {
   log "6/7 unattended security upgrades"
-  put_file /etc/apt/apt.conf.d/20auto-upgrades 644 <<'CONF'
+  case $OS_FAMILY in
+    debian)
+      put_file /etc/apt/apt.conf.d/20auto-upgrades 644 <<'CONF'
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
 APT::Periodic::AutocleanInterval "7";
 CONF
-  run systemctl enable --now unattended-upgrades
+      run systemctl enable --now unattended-upgrades
+      ;;
+    fedora)
+      put_file /etc/dnf/automatic.conf 644 <<'CONF'
+[commands]
+upgrade_type = security
+download_updates = yes
+apply_updates = yes
+random_sleep = 360
+
+[emitters]
+emit_via = stdio
+CONF
+      run systemctl enable --now dnf-automatic.timer
+      ;;
+  esac
 }
 
 step_sysctl() {
@@ -508,14 +680,14 @@ restart_ssh() {
     systemctl disable --now ssh.socket >/dev/null 2>&1 || true
     systemctl enable ssh.service >/dev/null 2>&1 || true
   fi
-  systemctl restart ssh 2>/dev/null || systemctl restart sshd
+  systemctl restart "$SSH_SERVICE" 2>/dev/null || systemctl restart ssh 2>/dev/null || systemctl restart sshd
   for _ in 1 2 3 4 5; do
     ss -ltnH "sport = :$SSH_PORT" | grep -q . && return 0
     sleep 1
   done
   warn "sshd is not listening on $SSH_PORT, rolling back"
   restore_backup "$BACKUP_DIR"
-  die "rollback done, check: journalctl -u ssh"
+  die "rollback done, check: journalctl -u $SSH_SERVICE"
 }
 
 # --- safety timer & rollback ----------------------------------------------------
@@ -553,12 +725,17 @@ restore_backup() {
   fi
   while IFS= read -r -d '' f; do
     rel=${f#"$dir"}
-    case $rel in /created.list|/ufw.state|/ssh.socket.state) continue ;; esac
+    case $rel in /created.list|/ufw.state|/fw.state|/fw.zone|/ssh.socket.state) continue ;; esac
     cp -a "$f" "$rel"
     info "restored $rel"
   done < <(find "$dir" -type f -print0)
   if [[ $(cat "$dir/ufw.state" 2>/dev/null) == inactive ]]; then
     ufw --force disable >/dev/null 2>&1 || true; info "ufw disabled (was inactive before)"
+  fi
+  if [[ $(cat "$dir/fw.state" 2>/dev/null) == inactive ]]; then
+    systemctl disable --now firewalld >/dev/null 2>&1 || true; info "firewalld stopped (was inactive before)"
+  elif [[ -s $dir/fw.zone ]]; then
+    firewall-cmd --set-default-zone="$(cat "$dir/fw.zone")" >/dev/null 2>&1 || true
   fi
   if [[ $(cat "$dir/ssh.socket.state" 2>/dev/null) == enabled ]]; then
     systemctl disable ssh.service >/dev/null 2>&1 || true
@@ -596,7 +773,7 @@ main() {
   [[ -n $config ]] && load_config "$config"
   set_defaults
   validate
-  command -v apt-get >/dev/null || die "only Debian/Ubuntu are supported"
+  detect_os
   if dry; then
     warn "dry-run: nothing will be changed"
   else

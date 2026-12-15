@@ -81,6 +81,44 @@ find_sshd() {
   [ "$output" = "aes256-ctr" ]
 }
 
+@test "OS profile picks the admin group and ssh service" {
+  run bash -c '
+    source "$H"
+    apply_os_profile ubuntu; echo "$OS_FAMILY $SUDO_GROUP $SSH_SERVICE"
+    apply_os_profile debian; echo "$SUDO_GROUP"
+    apply_os_profile fedora; echo "$OS_FAMILY $SUDO_GROUP $SSH_SERVICE"
+    apply_os_profile rhel; echo "$SUDO_GROUP"
+    apply_os_profile centos; echo "$SUDO_GROUP"
+    apply_os_profile rocky; echo "$SUDO_GROUP"
+    apply_os_profile almalinux; echo "$SUDO_GROUP"
+  '
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "debian sudo ssh" ]
+  [ "${lines[1]}" = "sudo" ]
+  [ "${lines[2]}" = "fedora wheel sshd" ]
+  [ "${lines[3]}" = "wheel" ]
+  [ "${lines[4]}" = "wheel" ]
+  [ "${lines[5]}" = "wheel" ]
+  [ "${lines[6]}" = "wheel" ]
+  run bash -c 'source "$H"; apply_os_profile arch'
+  [ "$status" -ne 0 ]
+  [[ $output == *"Unsupported OS: arch"* ]]
+}
+
+@test "fedora firewall dry-run does not call ufw" {
+  run bash -c '
+    source "$H"
+    apply_os_profile fedora
+    DRY_RUN=1 SSH_PORT=2222 SSH_ALLOW_FROM="" ALLOW_PORTS="80/tcp" WG_PORT="" UFW_RESET=0
+    BACKUP_DIR="" CHANGED=0 UFW_CHANGED=0
+    step_firewall
+  '
+  [ "$status" -eq 0 ]
+  [[ $output == *"firewall-cmd"* ]]
+  [[ $output == *"set-default-zone=drop"* ]]
+  [[ $output != *"ufw "* ]]
+}
+
 @test "sudoers rule is the form both sudo and sudo-rs accept" {
   run bash -c 'source "$H"; sudoers_rule deploy 1; sudoers_rule ops 0'
   [ "$status" -eq 0 ]
