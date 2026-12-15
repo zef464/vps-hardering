@@ -17,7 +17,13 @@ if ssh -p "$PORT" -o BatchMode=yes -o PubkeyAuthentication=no -o StrictHostKeyCh
   bad "password/keyboard-interactive login possible"
 else ok "password login refused"; fi
 ss -ltnH "sport = :22" | grep -q . && bad "sshd still listens on 22" || ok "nothing listens on 22"
-ufw status verbose | grep -q "deny (incoming)" && ok "ufw default deny" || bad "ufw default policy"
+if command -v ufw >/dev/null; then
+  ufw status verbose | grep -q "deny (incoming)" && ok "ufw default deny" || bad "ufw default policy"
+elif command -v firewall-cmd >/dev/null; then
+  [[ $(firewall-cmd --get-default-zone 2>/dev/null) == drop ]] && ok "firewalld zone drop" || bad "firewalld default zone"
+else
+  bad "no firewall tool"
+fi
 fail2ban-client status sshd >/dev/null && ok "fail2ban sshd jail" || bad "fail2ban sshd jail"
 sshd -T | grep -qx "kexalgorithms .*curve25519.*" && ok "strict KEX applied" || bad "KEX list"
 if command -v ssh-audit >/dev/null; then

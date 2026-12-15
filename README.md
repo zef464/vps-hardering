@@ -18,7 +18,7 @@
 | обновления вручную | `unattended-upgrades` для security-патчей |
 | дефолтные sysctl | anti-spoofing, без ICMP redirects и source routing, SYN cookies, закрытые kernel pointers |
 
-Поддерживается: Debian 12/13, Ubuntu 22.04/24.04. Ubuntu 26.04 гоняется в CI.
+Поддерживается: Debian и Ubuntu (`sudo`, `ufw`, `unattended-upgrades`), а также Fedora, RHEL, CentOS, Rocky и AlmaLinux (`wheel`, `firewalld`, `dnf-automatic`). Семья читается из `/etc/os-release` до любых изменений. CI гоняет Ubuntu 22.04/24.04/26.04. CrowdSec ставится только на Debian/Ubuntu.
 
 ## Быстрый старт
 
@@ -71,7 +71,7 @@ harden.sh
  ├─ packages        ставит только недостающее
  ├─ user            deploy + authorized_keys + sudoers (visudo -cf)
  ├─ sshd            drop-in 10-hardening.conf → sshd -t → sshd -T (проверка итога)
- ├─ firewall        ufw: deny in, limit SSH, нужные порты
+ ├─ firewall        Debian: ufw deny in. Fedora: firewalld, зона drop
  ├─ bruteforce      fail2ban | crowdsec
  ├─ updates         unattended-upgrades
  ├─ sysctl          /etc/sysctl.d/90-hardening.conf

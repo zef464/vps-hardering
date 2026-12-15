@@ -2,6 +2,15 @@
 
 Формат: [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версии по [SemVer](https://semver.org/lang/ru/).
 
+## [0.3.0] - 2026-12-15
+
+### Добавлено
+- Профиль ОС в начале работы: `/etc/os-release`, затем `apply_os_profile`. Debian/Ubuntu используют группу `sudo`, ufw и unattended-upgrades. Fedora, RHEL, CentOS, Rocky и AlmaLinux используют группу `wheel`, firewalld (зона `drop`) и `dnf-automatic`. На клонах RHEL для fail2ban ставится EPEL.
+
+### Изменено
+- `audit.sh` и `tests/integration.sh` смотрят firewalld и таймер `dnf-automatic`, если это не Debian/Ubuntu.
+- CrowdSec по-прежнему ставится только на Debian/Ubuntu.
+
 ## [0.2.1] - 2026-12-14
 
 ### Исправлено

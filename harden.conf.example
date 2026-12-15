@@ -41,7 +41,7 @@ SSH_STRICT_CRYPTO=1
 # 1 = also install lynis and ssh-audit for ./audit.sh --lynis --ssh-audit
 INSTALL_AUDIT_TOOLS=0
 
-# 1 = wipe all existing ufw rules first (use when you changed SSH_PORT).
+# 1 = wipe existing firewall rules first (ufw, or the firewalld drop zone).
 UFW_RESET=0
 
 # Minutes until SSH/firewall changes roll back automatically unless you
