@@ -36,18 +36,30 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: ssh-keygen -q -t ed25519 -N "" -f ~/.ssh/ci_key
-      - name: harden (first run)
-        run: |
-          sudo PUBKEY="$(cat ~/.ssh/ci_key.pub)" SAFETY_TIMEOUT=0 \
-            INSTALL_AUDIT_TOOLS=1 ./harden.sh
-      - name: run the integration checks
-        run: sudo bash tests/integration.sh ~/.ssh/ci_key
-      - name: second run must change nothing
-        run: |
-          sudo PUBKEY="$(cat ~/.ssh/ci_key.pub)" SAFETY_TIMEOUT=0 \
-            INSTALL_AUDIT_TOOLS=1 ./harden.sh | tee second-run.log
-          grep -q "done: 0 change(s)" second-run.log
-      - name: audit report
-        if: always()
-        run: sudo ./audit.sh --ssh-audit --lynis || true
+      - name: full integration
+        run: sudo bash tests/ci-vm-integration.sh
+
+  # Fedora/Alma/CentOS/Debian: no hosted runners; privileged systemd containers on ubuntu-24.04.
+  integration-containers:
+    needs: [lint, unit]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: debian-12
+            image: debian:12
+          - id: debian-13
+            image: debian:13
+          - id: fedora
+            image: fedora:42
+          - id: almalinux-9
+            image: almalinux:9
+          - id: centos-stream-9
+            image: quay.io/centos/centos:stream9
+    name: integration (${{ matrix.id }})
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: full integration in ${{ matrix.image }}
+        run: bash tests/ci-docker-integration.sh "${{ matrix.image }}"
