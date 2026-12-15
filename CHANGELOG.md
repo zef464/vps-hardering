@@ -10,7 +10,7 @@
 ### Изменено
 - `audit.sh` и `tests/integration.sh` смотрят firewalld и таймер `dnf-automatic`, если это не Debian/Ubuntu.
 - CrowdSec по-прежнему ставится только на Debian/Ubuntu.
-- CI: Ubuntu 22.04/24.04/26.04 на hosted VM; Debian 12/13, Fedora 42, AlmaLinux 9 и CentOS Stream 9 — в privileged Docker с systemd на `ubuntu-24.04` (у GitHub нет отдельных раннеров под эти дистрибутивы).
+- CI: полный прогон на Ubuntu 22.04/24.04/26.04; для Debian 12/13, Fedora, AlmaLinux 9 и CentOS Stream 9 — только `harden.sh --dry-run` в контейнерах (у GitHub нет VM под эти ОС; полный прогон — на своём VPS, см. `docs/testing.md`).
 
 ## [0.2.1] - 2026-12-14
 

@@ -17,11 +17,11 @@ make check
 
 `.github/workflows/ci.yml` на каждый push и раз в неделю (ловит изменения в новых пакетах OpenSSH):
 
-1. **Ubuntu (hosted VM):** `tests/ci-vm-integration.sh` на раннерах 22.04, 24.04 и 26.04 — полноценные VM с sudo и systemd.
-2. **Debian 12/13, Fedora, AlmaLinux 9, CentOS Stream 9:** тот же сценарий через `tests/ci-docker-integration.sh` — privileged-контейнер с systemd на `ubuntu-24.04` (отдельных GitHub-раннеров под эти ОС нет; для Debian собирается образ с `tests/docker/debian-systemd.Dockerfile`).
+1. **Ubuntu 22.04 / 24.04 / 26.04 (hosted VM):** полный `harden.sh` + `tests/integration.sh` + повторный прогон + `audit.sh`.
+2. **Debian 12/13, Fedora, AlmaLinux 9, CentOS Stream 9:** в job `smoke` только `./harden.sh --dry-run` внутри официального Docker-образа (профиль ОС и план без изменений системы). Отдельных GitHub-раннеров под эти дистрибутивы нет; «настоящий» прогон — дроплет/VPS ниже.
 3. `tests/integration.sh`: вход по ключу на 2222 + `sudo -n`, отказ root и паролю, на 22 никто не слушает, ufw или firewalld `drop`, fail2ban, `ssh-audit` без `[fail]`;
 4. повторный запуск должен напечатать `done: 0 change(s)`;
-5. `audit.sh --ssh-audit --lynis` в лог.
+5. `audit.sh --ssh-audit --lynis` в лог (на Ubuntu в CI).
 
 ## 3. Настоящий VPS: дроплет DigitalOcean (~$0.01 за прогон)
 
