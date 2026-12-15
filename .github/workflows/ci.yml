@@ -26,7 +26,7 @@ jobs:
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq bats openssh-server
       - run: bats tests/
 
-  # Real run on a throwaway GitHub VM: apply, log in, re-run, audit.
+  # Full apply on GitHub VMs (systemd, ssh, ufw). Other distros: smoke job below.
   integration:
     needs: [lint, unit]
     strategy:
@@ -51,3 +51,35 @@ jobs:
       - name: audit report
         if: always()
         run: sudo ./audit.sh --ssh-audit --lynis || true
+
+  # No hosted runners for these OSes: dry-run in official container images only.
+  smoke:
+    needs: [lint, unit]
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - debian:12
+          - debian:13
+          - fedora:42
+          - almalinux:9
+          - quay.io/centos/centos:stream9
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: harden.sh --dry-run (OS profile + plan)
+        run: |
+          set -euo pipefail
+          if command -v apt-get >/dev/null; then
+            apt-get update -qq
+            apt-get install -y -qq openssh-client ca-certificates
+          else
+            dnf install -y -q openssh-clients ca-certificates
+          fi
+          PUBKEY="$(ssh-keygen -t ed25519 -N "" -q -f /tmp/ci -C ci && cat /tmp/ci.pub)" \
+            ./harden.sh --dry-run

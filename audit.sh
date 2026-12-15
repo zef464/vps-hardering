@@ -55,17 +55,21 @@ fi
 
 # --- firewall -----------------------------------------------------------------------
 section "firewall"
-UFW=$(ufw status verbose 2>/dev/null)
+UFW=$(ufw status verbose 2>/dev/null || true)
 if grep -q "^Status: active" <<<"$UFW"; then
   pass "ufw active"
   grep -q "deny (incoming)" <<<"$UFW" && pass "default deny incoming" || fail "ufw default incoming policy is not deny"
   if grep -E '^[0-9]+(/tcp)? .*(LIMIT|ALLOW) IN +Anywhere' <<<"$UFW" | grep -qE "^(${ports// /|})(/tcp)? "; then
     warn "SSH is open to Anywhere; restrict it to the VPN subnet (SSH_ALLOW_FROM)"
   fi
+elif systemctl is-active --quiet firewalld 2>/dev/null; then
+  zone=$(firewall-cmd --get-default-zone 2>/dev/null || true)
+  if [[ $zone == drop ]]; then pass "firewalld default zone drop"
+  else fail "firewalld default zone is '${zone:-unknown}', want drop"; fi
 elif command -v nft >/dev/null && [[ -n $(nft list ruleset 2>/dev/null) ]]; then
-  warn "ufw inactive, but an nftables ruleset exists (check it manually)"
+  warn "no ufw/firewalld, but an nftables ruleset exists (check it manually)"
 else
-  fail "no active firewall (ufw inactive)"
+  fail "no active firewall"
 fi
 
 # --- brute force -----------------------------------------------------------------------
@@ -139,10 +143,18 @@ nopw=$(grep -rhs 'NOPASSWD' /etc/sudoers /etc/sudoers.d 2>/dev/null | grep -v '^
 section "updates"
 if [[ -f /etc/apt/apt.conf.d/20auto-upgrades ]] && grep -q 'Unattended-Upgrade "1"' /etc/apt/apt.conf.d/20auto-upgrades; then
   pass "unattended-upgrades enabled"
+elif systemctl is-enabled --quiet dnf-automatic.timer 2>/dev/null; then
+  pass "dnf-automatic timer enabled"
 else
   fail "unattended security upgrades are not enabled"
 fi
-sec=$(apt list --upgradable 2>/dev/null | grep -c -- '-security' || true)
+if command -v apt-get >/dev/null; then
+  sec=$(apt list --upgradable 2>/dev/null | grep -c -- '-security' || true)
+elif command -v dnf >/dev/null; then
+  sec=$(dnf -q updateinfo list security 2>/dev/null | grep -c 'Sec\.' || true)
+else
+  sec=0
+fi
 [[ $sec -eq 0 ]] && pass "no pending security updates" || warn "$sec pending security update(s)"
 [[ -f /var/run/reboot-required ]] && warn "reboot required (kernel/libc update installed)" || pass "no reboot pending"
 

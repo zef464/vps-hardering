@@ -2,6 +2,16 @@
 
 Формат: [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версии по [SemVer](https://semver.org/lang/ru/).
 
+## [0.3.0] - 2026-12-15
+
+### Добавлено
+- Профиль ОС в начале работы: `/etc/os-release`, затем `apply_os_profile`. Debian/Ubuntu используют группу `sudo`, ufw и unattended-upgrades. Fedora, RHEL, CentOS, Rocky и AlmaLinux используют группу `wheel`, firewalld (зона `drop`) и `dnf-automatic`. На клонах RHEL для fail2ban ставится EPEL.
+
+### Изменено
+- `audit.sh` и `tests/integration.sh` смотрят firewalld и таймер `dnf-automatic`, если это не Debian/Ubuntu.
+- CrowdSec по-прежнему ставится только на Debian/Ubuntu.
+- CI: полный прогон на Ubuntu 22.04/24.04/26.04; для Debian 12/13, Fedora, AlmaLinux 9 и CentOS Stream 9 — только `harden.sh --dry-run` в контейнерах (у GitHub нет VM под эти ОС; полный прогон — на своём VPS, см. `docs/testing.md`).
+
 ## [0.2.1] - 2026-12-14
 
 ### Исправлено
