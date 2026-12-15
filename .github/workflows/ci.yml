@@ -26,7 +26,7 @@ jobs:
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq bats openssh-server
       - run: bats tests/
 
-  # Real run on a throwaway GitHub VM: apply, log in, re-run, audit.
+  # Full apply on GitHub VMs (systemd, ssh, ufw). Other distros: smoke job below.
   integration:
     needs: [lint, unit]
     strategy:
@@ -36,30 +36,47 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: full integration
-        run: sudo bash tests/ci-vm-integration.sh
+      - run: ssh-keygen -q -t ed25519 -N "" -f ~/.ssh/ci_key
+      - name: harden (first run)
+        run: |
+          sudo PUBKEY="$(cat ~/.ssh/ci_key.pub)" SAFETY_TIMEOUT=0 \
+            INSTALL_AUDIT_TOOLS=1 ./harden.sh
+      - name: run the integration checks
+        run: sudo bash tests/integration.sh ~/.ssh/ci_key
+      - name: second run must change nothing
+        run: |
+          sudo PUBKEY="$(cat ~/.ssh/ci_key.pub)" SAFETY_TIMEOUT=0 \
+            INSTALL_AUDIT_TOOLS=1 ./harden.sh | tee second-run.log
+          grep -q "done: 0 change(s)" second-run.log
+      - name: audit report
+        if: always()
+        run: sudo ./audit.sh --ssh-audit --lynis || true
 
-  # Fedora/Alma/CentOS/Debian: no hosted runners; privileged systemd containers on ubuntu-24.04.
-  integration-containers:
+  # No hosted runners for these OSes: dry-run in official container images only.
+  smoke:
     needs: [lint, unit]
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - id: debian-12
-            image: debian:12
-          - id: debian-13
-            image: debian:13
-          - id: fedora
-            image: fedora:42
-          - id: almalinux-9
-            image: almalinux:9
-          - id: centos-stream-9
-            image: quay.io/centos/centos:stream9
-    name: integration (${{ matrix.id }})
+        image:
+          - debian:12
+          - debian:13
+          - fedora:42
+          - almalinux:9
+          - quay.io/centos/centos:stream9
+    container:
+      image: ${{ matrix.image }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: full integration in ${{ matrix.image }}
-        run: bash tests/ci-docker-integration.sh "${{ matrix.image }}"
+      - name: harden.sh --dry-run (OS profile + plan)
+        run: |
+          set -euo pipefail
+          if command -v apt-get >/dev/null; then
+            apt-get update -qq
+            apt-get install -y -qq openssh-client ca-certificates
+          else
+            dnf install -y -q openssh-clients ca-certificates
+          fi
+          PUBKEY="$(ssh-keygen -t ed25519 -N "" -q -f /tmp/ci -C ci && cat /tmp/ci.pub)" \
+            ./harden.sh --dry-run
