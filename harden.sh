@@ -470,18 +470,23 @@ step_sshd() {
   dry && return 0
   install -d -m 755 /run/sshd   # missing when only ssh.socket was used
   if ! sshd -t; then
-    warn "sshd -t failed, restoring previous config"
-    restore_backup "$BACKUP_DIR"
-    die "sshd config invalid, nothing restarted"
+    fail_sshd "sshd config invalid"
   fi
   # Make sure the effective config is what we intended (other drop-ins
   # or Match blocks could override it).
   local eff
   eff=$(sshd -T -C user="$ADMIN_USER",host=localhost,addr=127.0.0.1 2>/dev/null || sshd -T)
-  grep -qx "passwordauthentication no" <<<"$eff" || die "effective PasswordAuthentication is not 'no', check /etc/ssh/sshd_config.d/"
-  grep -qx "permitrootlogin no" <<<"$eff" || die "effective PermitRootLogin is not 'no'"
-  grep -qx "port $SSH_PORT" <<<"$eff" || die "effective Port is not $SSH_PORT"
+  grep -qx "passwordauthentication no" <<<"$eff" || fail_sshd "effective PasswordAuthentication is not 'no', check /etc/ssh/sshd_config.d/"
+  grep -qx "permitrootlogin no" <<<"$eff" || fail_sshd "effective PermitRootLogin is not 'no'"
+  grep -qx "port $SSH_PORT" <<<"$eff" || fail_sshd "effective Port is not $SSH_PORT"
 }
+
+fail_sshd() {
+  warn "$1, restoring previous config"
+  restore_backup "$BACKUP_DIR"
+  die "$1, nothing restarted"
+}
+
 
 UFW_CHANGED=0
 step_firewall() {
