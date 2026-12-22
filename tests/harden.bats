@@ -10,7 +10,7 @@ setup() {
   export KEY H
   # stubs so restore/firewall code never touches the real system
   mkdir -p "$BATS_TEST_TMPDIR/bin"
-  for c in ufw systemctl; do printf '#!/bin/sh\necho "%s $*" >>"%s/calls"\n' "$c" "$BATS_TEST_TMPDIR" >"$BATS_TEST_TMPDIR/bin/$c"; done
+  for c in ufw systemctl gpasswd firewall-cmd systemd-run; do printf '#!/bin/sh\necho "%s $*" >>"%s/calls"\n' "$c" "$BATS_TEST_TMPDIR" >"$BATS_TEST_TMPDIR/bin/$c"; done
   printf '#!/bin/sh\nexit 0\n' >"$BATS_TEST_TMPDIR/bin/sshd"
   chmod +x "$BATS_TEST_TMPDIR"/bin/*
 }
@@ -202,4 +202,93 @@ EOF
   [ "$status" -eq 0 ]
   [[ ${lines[-1]} == "original gone" ]]
   grep -q "ufw --force disable" "$BATS_TEST_TMPDIR/calls"
+}
+
+@test "restore_groups takes the user out of the group the script added" {
+  run bash -c '
+    export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+    source "$H"
+    d="$BATS_TEST_TMPDIR/backup"; mkdir -p "$d"
+    restore_groups "$d"            # nothing recorded: nothing to do
+    echo "deploy sudo" >"$d/groups.added"
+    restore_groups "$d" >/dev/null
+    cat "$BATS_TEST_TMPDIR/calls"'
+  [ "$status" -eq 0 ]
+  [ "$output" = "gpasswd -d deploy sudo" ]
+}
+
+@test "restore_ufw follows the backed-up ufw.conf, or ufw.state in old backups" {
+  run bash -c '
+    export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+    cat >"$BATS_TEST_TMPDIR/bin/ufw" <<EOF
+#!/bin/sh
+echo "ufw \$*" >>"$BATS_TEST_TMPDIR/calls"
+[ "\$1" = status ] && echo "Status: active"
+exit 0
+EOF
+    source "$H"
+    d="$BATS_TEST_TMPDIR/backup"; mkdir -p "$d/etc/ufw"
+    echo "ENABLED=yes" >"$d/etc/ufw/ufw.conf"; restore_ufw "$d" >/dev/null
+    echo "ENABLED=no" >"$d/etc/ufw/ufw.conf"; restore_ufw "$d" >/dev/null
+    rm "$d/etc/ufw/ufw.conf"; echo inactive >"$d/ufw.state"; restore_ufw "$d" >/dev/null
+    rm "$d/ufw.state"; restore_ufw "$d" >/dev/null     # firewall step never ran: leave ufw alone
+    cat "$BATS_TEST_TMPDIR/calls"'
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "ufw status" ]
+  [ "${lines[1]}" = "ufw reload" ]
+  [ "${lines[2]}" = "ufw --force disable" ]
+  [ "${lines[3]}" = "ufw --force disable" ]
+  [ "${#lines[@]}" -eq 4 ]
+}
+
+@test "restore_firewalld makes the drop zone match the snapshot" {
+  run bash -c '
+    export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+    cat >"$BATS_TEST_TMPDIR/bin/firewall-cmd" <<EOF
+#!/bin/sh
+echo "firewall-cmd \$*" >>"$BATS_TEST_TMPDIR/calls"
+case "\$*" in
+  *--list-ports) echo "22/tcp 2222/tcp" ;;
+  *--list-rich-rules) printf "%s\n" "rule a" "rule b" ;;
+esac
+exit 0
+EOF
+    source "$H"
+    d="$BATS_TEST_TMPDIR/backup"; mkdir -p "$d"
+    echo "22/tcp" >"$d/fw.drop.ports"
+    echo "rule a" >"$d/fw.drop.rich"
+    restore_firewalld "$d" >/dev/null
+    cat "$BATS_TEST_TMPDIR/calls"'
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "firewall-cmd --permanent --zone=drop --add-port=22/tcp" ]
+  [ "${lines[1]}" = "firewall-cmd --permanent --zone=drop --list-ports" ]
+  [ "${lines[2]}" = "firewall-cmd --permanent --zone=drop --remove-port=2222/tcp" ]
+  [ "${lines[3]}" = "firewall-cmd --permanent --zone=drop --add-rich-rule=rule a" ]
+  [ "${lines[4]}" = "firewall-cmd --permanent --zone=drop --list-rich-rules" ]
+  [ "${lines[5]}" = "firewall-cmd --permanent --zone=drop --remove-rich-rule=rule b" ]
+  [ "${lines[6]}" = "firewall-cmd --reload" ]
+  [ "${#lines[@]}" -eq 7 ]
+}
+
+@test "the timer stays on the backup of the earliest unconfirmed run" {
+  run bash -c '
+    export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+    source "$H"
+    B="$BATS_TEST_TMPDIR"; mkdir -p "$B/a"
+    PENDING_FILE="$B/pending" INSTALL_PATH="$B/bin/vps-hardening" SAFETY_TIMEOUT=5 ROLLBACK_UNIT=u
+    BACKUP_DIR="$B/a"; arm_safety_timer >/dev/null
+    BACKUP_DIR="$B/b"; arm_safety_timer >/dev/null
+    echo "pending: $(cat "$PENDING_FILE")"
+    echo "target: $(rollback_target "") / $(rollback_target "$B/x")"
+    echo "armed for a: $(grep -c -- "--rollback $B/a\$" "$B/calls")"
+    clear_pending
+    [[ -e $PENDING_FILE ]] || echo "pending cleared"
+    echo "$B/gone" >"$PENDING_FILE"
+    echo "deleted dir: $(rollback_target "")x"'
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "pending: $BATS_TEST_TMPDIR/a" ]
+  [ "${lines[1]}" = "target: $BATS_TEST_TMPDIR/a / $BATS_TEST_TMPDIR/x" ]
+  [ "${lines[2]}" = "armed for a: 2" ]
+  [ "${lines[3]}" = "pending cleared" ]
+  [ "${lines[4]}" = "deleted dir: x" ]
 }

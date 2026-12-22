@@ -12,11 +12,14 @@
 #   PUBKEY="ssh-ed25519 AAAA... you@host" ./harden.sh
 #   ./harden.sh --config harden.conf --dry-run
 #   ./harden.sh --confirm     # cancel the rollback timer
-#   ./harden.sh --rollback    # restore the last backup now
+#   ./harden.sh --rollback    # undo every run that was not confirmed
 set -euo pipefail
 
-VERSION="0.3.0"
+VERSION="0.3.1"
 BACKUP_ROOT="${BACKUP_ROOT:-/var/backups/vps-hardening}"
+# Holds the backup the armed timer will restore: the state before the earliest
+# run that is still waiting for --confirm.
+PENDING_FILE="$BACKUP_ROOT/pending"
 INSTALL_PATH="/usr/local/sbin/vps-hardening"
 ROLLBACK_UNIT="vps-hardening-rollback"
 SSHD_DROPIN="/etc/ssh/sshd_config.d/10-hardening.conf"
@@ -52,7 +55,9 @@ Usage: harden.sh [options]
   -c, --config FILE   read KEY=VALUE settings (environment wins over the file)
   -n, --dry-run       show what would change, touch nothing (no root needed)
       --confirm       cancel the automatic rollback timer
-      --rollback      restore files from the latest backup and restart ssh
+      --rollback      restore the backup of the earliest unconfirmed run (o
+                      the latest one) and restart ssh: files, firewall rules,
+                      sudo group membership
   -h, --help          this help
   -V, --version       print version
 
@@ -425,6 +430,11 @@ step_user() {
   fi
   if ! id -nG "$ADMIN_USER" 2>/dev/null | tr ' ' '\n' | grep -qx "$SUDO_GROUP"; then
     run usermod -aG "$SUDO_GROUP" "$ADMIN_USER"
+    if ! dry; then
+      # remembered, so that --rollback takes the user out of the group again
+      echo "$ADMIN_USER $SUDO_GROUP" >>"$BACKUP_DIR/groups.added"
+      CHANGED=$((CHANGED + 1)); log "added $ADMIN_USER to $SUDO_GROUP"
+    fi
   fi
   local home ak sudoers rule
   home=$(getent passwd "$ADMIN_USER" | cut -d: -f6 || true); home=${home:-/home/$ADMIN_USER}
@@ -487,7 +497,6 @@ fail_sshd() {
   die "$1, nothing restarted"
 }
 
-
 UFW_CHANGED=0
 step_firewall() {
   log "4/7 firewall ($OS_FAMILY): deny incoming, SSH $SSH_PORT${SSH_ALLOW_FROM:+ from $SSH_ALLOW_FROM}, ${ALLOW_PORTS:-no public ports}${WG_PORT:+, wg $WG_PORT/udp}"
@@ -501,11 +510,25 @@ step_firewall() {
   fi
 }
 
+# snapshot_ufw: copy the files ufw keeps its rules, defaults and on/off state
+# in. Not backup(): a file that does not exist (ufw just installed) must not
+# land in created.list, or a rollback would delete the package defaults.
+snapshot_ufw() {
+  local f
+  [[ -n $BACKUP_DIR ]] || return 0
+  for f in /etc/ufw/*.rules /etc/ufw/ufw.conf /etc/default/ufw; do
+    [[ -f $f ]] || continue
+    mkdir -p "$BACKUP_DIR$(dirname "$f")"
+    cp -a "$f" "$BACKUP_DIR$f"
+  done
+}
+
 step_firewall_debian() {
   local before
   before=$(ufw status verbose 2>/dev/null || true)
   if [[ -n $BACKUP_DIR ]]; then
     grep -q "^Status: active" <<<"$before" && echo active >"$BACKUP_DIR/ufw.state" || echo inactive >"$BACKUP_DIR/ufw.state"
+    snapshot_ufw
   fi
   if [[ $UFW_RESET == 1 ]]; then run ufw --force reset; fi
   run ufw default deny incoming
@@ -537,6 +560,9 @@ step_firewall_fedora() {
     if systemctl is-active --quiet firewalld 2>/dev/null; then
       echo active >"$BACKUP_DIR/fw.state"
       firewall-cmd --get-default-zone >"$BACKUP_DIR/fw.zone" 2>/dev/null || true
+      # the drop zone is the only one this script edits
+      firewall-cmd --permanent --zone=drop --list-ports 2>/dev/null | tr ' ' '\n' >"$BACKUP_DIR/fw.drop.ports"
+      firewall-cmd --permanent --zone=drop --list-rich-rules 2>/dev/null >"$BACKUP_DIR/fw.drop.rich"
     else
       echo inactive >"$BACKUP_DIR/fw.state"
     fi
@@ -697,19 +723,50 @@ restart_ssh() {
 
 # --- safety timer & rollback ----------------------------------------------------
 
+# pending_backup: prints the backup the armed timer will restore, nothing if
+# there is none (file missing or its directory was deleted).
+pending_backup() {
+  local d=""
+  [[ -r $PENDING_FILE ]] && d=$(<"$PENDING_FILE")
+  [[ -n $d && -d $d ]] && printf '%s\n' "$d"
+  return 0
+}
+
+clear_pending() { rm -f -- "$PENDING_FILE"; }
+
+# rollback_target [DIR]: the backup --rollback uses without an argument:
+# the one given, else the pending one, else the latest.
+rollback_target() {
+  local d=${1:-$(pending_backup)}
+  printf '%s\n' "${d:-$(latest_backup)}"
+}
+
 arm_safety_timer() {
   [[ $SAFETY_TIMEOUT -gt 0 ]] || { warn "SAFETY_TIMEOUT=0: no automatic rollback"; return 0; }
   command -v systemd-run >/dev/null || { warn "systemd-run not found, no automatic rollback"; return 0; }
-  install -m 755 "$(readlink -f "$0")" "$INSTALL_PATH"
+  # An earlier run may still be waiting for --confirm. Keep rolling back to
+  # its backup (the state before the first unconfirmed run), with a fresh
+  # timeout; a re-run must not make that run permanent.
+  local target=$BACKUP_DIR pending
+  pending=$(pending_backup)
+  [[ -n $pending ]] && target=$pending
+  # BASH_SOURCE, not $0: also right when the script was sourced (tests)
+  install -m 755 "$(readlink -f "${BASH_SOURCE[0]}")" "$INSTALL_PATH"
   systemctl stop "$ROLLBACK_UNIT.timer" >/dev/null 2>&1 || true
   systemctl reset-failed "$ROLLBACK_UNIT.service" >/dev/null 2>&1 || true
   systemd-run --quiet --unit="$ROLLBACK_UNIT" --on-active="${SAFETY_TIMEOUT}m" \
-    "$INSTALL_PATH" --rollback "$BACKUP_DIR"
-  info "rollback timer armed ($SAFETY_TIMEOUT min)"
+    "$INSTALL_PATH" --rollback "$target"
+  printf '%s\n' "$target" >"$PENDING_FILE"
+  if [[ $target == "$BACKUP_DIR" ]]; then
+    info "rollback timer armed ($SAFETY_TIMEOUT min)"
+  else
+    info "rollback timer re-armed ($SAFETY_TIMEOUT min): an earlier run is still unconfirmed"
+  fi
 }
 
 confirm() {
   [[ $EUID -eq 0 ]] || die "run as root"
+  clear_pending
   if systemctl stop "$ROLLBACK_UNIT.timer" 2>/dev/null; then
     log "rollback timer cancelled, changes are permanent"
   else
@@ -721,26 +778,104 @@ latest_backup() {
   find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort | tail -n1
 }
 
+# restore_groups DIR: take users out of the groups this script put them in.
+# The account itself stays.
+restore_groups() {
+  local dir=$1 user group
+  [[ -s $dir/groups.added ]] || return 0
+  while read -r user group; do
+    [[ -n $user ]] || continue
+    if gpasswd -d "$user" "$group" >/dev/null 2>&1; then
+      info "removed $user from $group"
+    elif id -nG "$user" 2>/dev/null | tr ' ' '\n' | grep -qx "$group"; then
+      warn "could not remove $user from $group"
+    else
+      info "$user is not in $group"
+    fi
+  done <"$dir/groups.added"
+}
+
+# restore_ufw DIR: the rule files are back on disk; make the running firewall
+# follow them. Backups from before 0.3.1 only recorded active/inactive, and a
+# rollback from before the firewall step (bad sshd config) has nothing: ufw
+# was not touched yet and must be left alone.
+restore_ufw() {
+  local dir=$1 conf=$1/etc/ufw/ufw.conf enabled=0
+  command -v ufw >/dev/null || return 0
+  if [[ -f $conf ]]; then
+    grep -qx 'ENABLED=yes' "$conf" && enabled=1
+  elif [[ -r $dir/ufw.state ]]; then
+    [[ $(<"$dir/ufw.state") == active ]] && enabled=1
+  else
+    return 0
+  fi
+  if [[ $enabled == 1 ]]; then
+    if ufw status 2>/dev/null | grep -q "Status: active"; then
+      ufw reload >/dev/null 2>&1 || warn "ufw reload failed, run: ufw reload"
+    else
+      ufw --force enable >/dev/null 2>&1 || warn "ufw enable failed, run: ufw enable"
+    fi
+    info "ufw: rules and defaults restored"
+  else
+    ufw --force disable >/dev/null 2>&1 || true; info "ufw disabled (was inactive before)"
+  fi
+}
+
+# restore_firewalld DIR: put the drop zone back as it was: drop what was
+# added since the snapshot, re-add what UFW_RESET=1 removed.
+restore_firewalld() {
+  local dir=$1
+  [[ -s $dir/fw.drop.ports || -s $dir/fw.drop.rich ]] || return 0
+  command -v firewall-cmd >/dev/null || return 0
+  fw_drop_restore ports "$dir/fw.drop.ports"
+  fw_drop_restore rich-rules "$dir/fw.drop.rich"
+  firewall-cmd --reload >/dev/null 2>&1 || warn "firewalld reload failed, run: firewall-cmd --reload"
+  info "firewalld: drop zone restored"
+}
+
+# fw_drop_restore ports|RICH-RULES FILE: make the permanent drop zone list
+# match FILE, one entry per line.
+fw_drop_restore() {
+  local what=$1 file=$2 e current opt=rich-rule
+  [[ $what == ports ]] && opt=port
+  [[ -f $file ]] || return 0
+  while IFS= read -r e; do
+    [[ -n $e ]] || continue
+    fw_cmd --permanent --zone=drop "--add-$opt=$e"
+  done <"$file"
+  current=$(firewall-cmd --permanent --zone=drop "--list-$what" 2>/dev/null)
+  [[ $what == ports ]] && current=${current// /$'\n'}
+  while IFS= read -r e; do
+    [[ -n $e ]] || continue
+    grep -qxF -- "$e" "$file" || firewall-cmd --permanent --zone=drop "--remove-$opt=$e" >/dev/null 2>&1 || true
+  done <<<"$current"
+}
+
 restore_backup() {
-  local dir=${1:-} f rel
+  local dir=${1:-} f rel zone
   [[ -n $dir && -d $dir ]] || die "no backup directory to restore"
   log "restoring from $dir"
+  restore_groups "$dir"
   if [[ -f $dir/created.list ]]; then
     while IFS= read -r f; do [[ -n $f ]] && rm -f -- "$f" && info "removed $f"; done <"$dir/created.list"
   fi
   while IFS= read -r -d '' f; do
     rel=${f#"$dir"}
-    case $rel in /created.list|/ufw.state|/fw.state|/fw.zone|/ssh.socket.state) continue ;; esac
+    # files directly in the backup root are notes for the rollback, not system files
+    [[ $rel == */*/* ]] || continue
     cp -a "$f" "$rel"
     info "restored $rel"
   done < <(find "$dir" -type f -print0)
-  if [[ $(cat "$dir/ufw.state" 2>/dev/null) == inactive ]]; then
-    ufw --force disable >/dev/null 2>&1 || true; info "ufw disabled (was inactive before)"
-  fi
+  restore_ufw "$dir"
   if [[ $(cat "$dir/fw.state" 2>/dev/null) == inactive ]]; then
     systemctl disable --now firewalld >/dev/null 2>&1 || true; info "firewalld stopped (was inactive before)"
-  elif [[ -s $dir/fw.zone ]]; then
-    firewall-cmd --set-default-zone="$(cat "$dir/fw.zone")" >/dev/null 2>&1 || true
+  else
+    restore_firewalld "$dir"
+    if [[ -s $dir/fw.zone ]]; then
+      zone=$(cat "$dir/fw.zone")
+      firewall-cmd --permanent --set-default-zone="$zone" >/dev/null 2>&1 || true
+      firewall-cmd --set-default-zone="$zone" >/dev/null 2>&1 || true
+    fi
   fi
   if [[ $(cat "$dir/ssh.socket.state" 2>/dev/null) == enabled ]]; then
     systemctl disable ssh.service >/dev/null 2>&1 || true
@@ -753,7 +888,7 @@ restore_backup() {
 # --- main ----------------------------------------------------------------------
 
 main() {
-  local config="" action=apply rollback_dir=""
+  local config="" action=apply rollback_dir="" prior_pending=""
   while (($#)); do
     case $1 in
       -c|--config) config=${2:?--config needs a file}; shift ;;
@@ -771,8 +906,10 @@ main() {
     confirm) confirm; return ;;
     rollback)
       [[ $EUID -eq 0 ]] || die "run as root"
+      rollback_dir=$(rollback_target "${rollback_dir:-}")
       systemctl stop "$ROLLBACK_UNIT.timer" >/dev/null 2>&1 || true
-      restore_backup "${rollback_dir:-$(latest_backup)}"; return ;;
+      clear_pending
+      restore_backup "$rollback_dir"; return ;;
   esac
 
   [[ -n $config ]] && load_config "$config"
@@ -788,6 +925,7 @@ main() {
     info "backups: $BACKUP_DIR"
     # Arm the rollback BEFORE anything that could cut access (ufw, sshd),
     # so even a crash mid-run is undone automatically.
+    prior_pending=$(pending_backup)
     arm_safety_timer
   fi
 
@@ -801,12 +939,16 @@ main() {
 
   if dry; then log "dry-run finished"; return 0; fi
   if [[ $SSH_CHANGED == 1 ]]; then restart_ssh; fi
-  if [[ $SSH_CHANGED == 0 && $UFW_CHANGED == 0 ]]; then
+  if [[ $SSH_CHANGED == 0 && $UFW_CHANGED == 0 && -z $prior_pending ]]; then
     # nothing that can lock you out changed: no need to wait for --confirm
     systemctl stop "$ROLLBACK_UNIT.timer" >/dev/null 2>&1 || true
+    clear_pending
   elif [[ $SAFETY_TIMEOUT -gt 0 ]]; then
     log "safety timer: in $SAFETY_TIMEOUT min SSH/firewall changes roll back automatically"
     log "unless you log in from a NEW terminal and run:  sudo $INSTALL_PATH --confirm"
+    if [[ -n $prior_pending ]]; then
+      log "an earlier run is still unconfirmed: the timer restores the state before it"
+    fi
   fi
   # nothing changed: drop the backup dir so --rollback picks a meaningful one
   if [[ $CHANGED -eq 0 ]]; then rm -rf -- "$BACKUP_DIR"; fi

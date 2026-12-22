@@ -37,6 +37,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: ssh-keygen -q -t ed25519 -N "" -f ~/.ssh/ci_key
+      - name: a rule of our own in ufw (a rollback must bring it back)
+        run: |
+          sudo ufw limit 22/tcp comment ci > /dev/null
+          sudo cp /etc/ufw/user.rules /tmp/user.rules.before
       - name: harden (first run)
         run: |
           sudo PUBKEY="$(cat ~/.ssh/ci_key.pub)" SAFETY_TIMEOUT=0 \
@@ -51,6 +55,86 @@ jobs:
       - name: audit report
         if: always()
         run: sudo ./audit.sh --ssh-audit --lynis || true
+      - name: --rollback restores the ufw rules from before hardening
+        run: |
+          sudo vps-hardening --rollback | tee rollback.log
+          grep -q "restore complete" rollback.log
+          sudo cmp /tmp/user.rules.before /etc/ufw/user.rules
+          if sudo grep -q "dport 2222" /etc/ufw/user.rules; then exit 1; fi
+          [[ $(sudo ufw status) == "Status: inactive" ]]
+          if id -nG deploy | tr ' ' '\n' | grep -qx sudo; then exit 1; fi
+          [[ ! -e /etc/sudoers.d/90-deploy ]]
+
+  # The rollback timer itself, with a real timeout (the job above turns it off).
+  rollback:
+    needs: [lint, unit]
+    strategy:
+      fail-fast: false
+      matrix:
+        # 22.04 runs ssh.service, 24.04+ ssh.socket (restored by --rollback)
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: ssh-keygen -q -t ed25519 -N "" -f ~/.ssh/ci_key
+      - name: state before hardening (ufw on, with rules of our own)
+        run: |
+          command -v ufw >/dev/null || { sudo apt-get update -qq; sudo apt-get install -y -qq ufw; }
+          sudo ufw default allow incoming > /dev/null
+          sudo ufw limit 22/tcp comment ci > /dev/null
+          sudo ufw --force enable
+          sudo cp /etc/ufw/user.rules /etc/default/ufw /tmp/
+          cat ~/.ssh/ci_key.pub >> ~/.ssh/authorized_keys
+          systemctl is-enabled ssh.socket > /tmp/ssh.socket.before 2>&1 || true
+          ssh -i ~/.ssh/ci_key -o BatchMode=yes -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null -p 22 "$USER@127.0.0.1" true
+      - name: harden with a 2 minute rollback timer, never confirm
+        run: |
+          sudo PUBKEY="$(cat ~/.ssh/ci_key.pub)" SAFETY_TIMEOUT=2 ./harden.sh | tee first-run.log
+          grep -q "rollback timer armed" first-run.log
+          systemctl is-active vps-hardening-rollback.timer
+      - name: the timer rolls everything back
+        run: |
+          for _ in $(seq 40); do
+            systemctl is-active --quiet vps-hardening-rollback.timer || break
+            sleep 5
+          done
+          ! systemctl is-active --quiet vps-hardening-rollback.timer
+          journalctl -u vps-hardening-rollback.service --no-pager | grep "restore complete"
+          ss -ltnH "sport = :22" | grep -q .
+          if ss -ltnH "sport = :2222" | grep -q .; then exit 1; fi
+          [[ ! -e /etc/ssh/sshd_config.d/10-hardening.conf ]]
+          [[ ! -e /etc/sudoers.d/90-deploy ]]
+          if id -nG deploy | tr ' ' '\n' | grep -qx sudo; then exit 1; fi
+          sudo cmp /tmp/user.rules /etc/ufw/user.rules
+          sudo cmp /tmp/ufw /etc/default/ufw
+          sudo ufw status verbose | grep "Default: allow (incoming)"
+          sudo ufw status | grep -q "22/tcp.*LIMIT"
+          if sudo ufw status | grep -q 2222; then exit 1; fi
+          [[ $(systemctl is-enabled ssh.socket 2>&1 || true) == "$(cat /tmp/ssh.socket.before)" ]]
+          [[ ! -e /var/backups/vps-hardening/pending ]]
+          ssh -i ~/.ssh/ci_key -o BatchMode=yes -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null -p 22 "$USER@127.0.0.1" true
+      - name: --confirm with no timer left
+        run: sudo vps-hardening --confirm | grep "no active rollback timer"
+      - name: a re-run before --confirm keeps the timer of the first run
+        run: |
+          sudo PUBKEY="$(cat ~/.ssh/ci_key.pub)" SAFETY_TIMEOUT=2 ./harden.sh | tee run-a.log
+          grep -q "rollback timer armed" run-a.log
+          first=$(sudo cat /var/backups/vps-hardening/pending)
+          sudo PUBKEY="$(cat ~/.ssh/ci_key.pub)" SAFETY_TIMEOUT=2 ./harden.sh | tee run-b.log
+          grep -q "done: 0 change(s)" run-b.log
+          grep -q "still unconfirmed" run-b.log
+          [[ $(sudo cat /var/backups/vps-hardening/pending) == "$first" ]]
+          systemctl is-active vps-hardening-rollback.timer
+      - name: --confirm makes the changes permanent
+        run: |
+          sudo vps-hardening --confirm | grep "cancelled"
+          [[ ! -e /var/backups/vps-hardening/pending ]]
+          sleep 150
+          ss -ltnH "sport = :2222" | grep -q .
+          [[ -e /etc/ssh/sshd_config.d/10-hardening.conf ]]
+          if systemctl list-timers --all | grep -q vps-hardening-rollback; then exit 1; fi
 
   # No hosted runners for these OSes: dry-run in official container images only.
   smoke:
