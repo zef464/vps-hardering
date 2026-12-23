@@ -2,7 +2,7 @@
 
 Формат: [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версии по [SemVer](https://semver.org/lang/ru/).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-23
 
 ### Исправлено
 - Fedora/firewalld: зона по умолчанию `drop` не действовала на интерфейс, уже привязанный NetworkManager к другой зоне (`public`, `FedoraServer`). Основной интерфейс (маршрут по умолчанию, только физический NIC) теперь явно переводится в `drop`, а профиль NetworkManager получает `connection.zone drop`.

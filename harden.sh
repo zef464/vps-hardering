@@ -15,7 +15,7 @@
 #   ./harden.sh --rollback    # undo every run that was not confirmed
 set -euo pipefail
 
-VERSION="0.3.1"
+VERSION="0.4.0"
 BACKUP_ROOT="${BACKUP_ROOT:-/var/backups/vps-hardening}"
 # Holds the backup the armed timer will restore: the state before the earliest
 # run that is still waiting for --confirm.
