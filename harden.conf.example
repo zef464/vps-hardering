@@ -28,9 +28,9 @@ WG_PORT=
 # ssh -L tunnels: no | local | yes
 SSH_TCP_FORWARDING=no
 
-# 1 = passwordless sudo for the key-only admin user (convenient for
-# automation). 0 = sudo asks for a password, set it with `passwd`.
-SUDO_NOPASSWD=1
+# 0 = sudo asks for a password (default): a stolen SSH key alone is not root.
+# Set it with `passwd ADMIN_USER`. 1 = passwordless sudo, for automation only.
+SUDO_NOPASSWD=0
 
 # fail2ban (local, simple) | crowdsec (shared blocklists) | none
 BRUTEFORCE=fail2ban

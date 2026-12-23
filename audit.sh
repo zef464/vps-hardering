@@ -66,6 +66,17 @@ elif systemctl is-active --quiet firewalld 2>/dev/null; then
   zone=$(firewall-cmd --get-default-zone 2>/dev/null || true)
   if [[ $zone == drop ]]; then pass "firewalld default zone drop"
   else fail "firewalld default zone is '${zone:-unknown}', want drop"; fi
+  routes=$(ip -o route show default 2>/dev/null || true)
+  uplink=""
+  while read -r dev; do
+    if [[ -e /sys/class/net/$dev/device ]]; then uplink=$dev; break; fi
+  done < <(awk '{ for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1) }' <<<"$routes")
+  if [[ -n $uplink ]]; then
+    uz=$(firewall-cmd --get-zone-of-interface="$uplink" 2>/dev/null || true)
+    uz=${uz:-$zone}
+    if [[ $uz == drop ]]; then pass "uplink $uplink is in zone drop"
+    else fail "uplink $uplink is in zone '${uz:-unknown}', firewall rules do not apply to it"; fi
+  fi
 elif command -v nft >/dev/null && [[ -n $(nft list ruleset 2>/dev/null) ]]; then
   warn "no ufw/firewalld, but an nftables ruleset exists (check it manually)"
 else
@@ -120,6 +131,11 @@ if [[ -S /var/run/docker.sock ]]; then
     else
       pass "no container ports published on 0.0.0.0"
     fi
+    if [[ $EUID -eq 0 ]] && command -v iptables >/dev/null && iptables -S DOCKER-USER &>/dev/null; then
+      iptables -S DOCKER-USER 2>/dev/null | grep -q vps-hardening-docker \
+        && pass "DOCKER-USER filters published ports (vps-hardening rules)" \
+        || fail "DOCKER-USER has no vps-hardening rules: published container ports are reachable from the internet"
+    fi
     mounts=$(docker ps -q | xargs -r docker inspect --format '{{.Name}} {{range .Mounts}}{{.Source}} {{end}}' | grep docker.sock || true)
     [[ -z $mounts ]] && pass "no container mounts docker.sock" || warn "docker.sock mounted into: $(awk '{print $1}' <<<"$mounts" | xargs) (root-equivalent; consider a socket proxy)"
   fi
@@ -171,9 +187,10 @@ fi
 if [[ $RUN_LYNIS == 1 ]]; then
   section "lynis"
   if command -v lynis >/dev/null; then
-    lynis audit system --quick --no-colors >/tmp/lynis-audit.log 2>&1 || true
-    score=$(grep -o 'Hardening index : [0-9]*' /tmp/lynis-audit.log | grep -o '[0-9]*$')
-    echo "  lynis hardening index: ${score:-?}/100 (full log: /tmp/lynis-audit.log, suggestions: /var/log/lynis-report.dat)"
+    lynis_log=$(mktemp /tmp/lynis-audit.XXXXXX.log)
+    lynis audit system --quick --no-colors >"$lynis_log" 2>&1 || true
+    score=$(grep -o 'Hardening index : [0-9]*' "$lynis_log" | grep -o '[0-9]*$')
+    echo "  lynis hardening index: ${score:-?}/100 (full log: $lynis_log, suggestions: /var/log/lynis-report.dat)"
   else
     warn "lynis not installed (apt install lynis, or INSTALL_AUDIT_TOOLS=1 in harden.sh)"
   fi

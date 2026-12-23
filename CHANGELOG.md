@@ -2,6 +2,26 @@
 
 Формат: [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версии по [SemVer](https://semver.org/lang/ru/).
 
+## [Unreleased]
+
+### Исправлено
+- Fedora/firewalld: зона по умолчанию `drop` не действовала на интерфейс, уже привязанный NetworkManager к другой зоне (`public`, `FedoraServer`). Основной интерфейс (маршрут по умолчанию, только физический NIC) теперь явно переводится в `drop`, а профиль NetworkManager получает `connection.zone drop`.
+- После перезагрузки firewalld проверяется, что интерфейс в `drop`; иначе откат и ошибка.
+- Откат возвращает зону интерфейса и `connection.zone` профиля NetworkManager.
+- `audit.sh` проверяет зону основного интерфейса, а не только зону по умолчанию.
+- `audit.sh --lynis` больше не пишет фиксированный `/tmp/lynis-audit.log` от root: лог создаётся через `mktemp`, чтобы нельзя было подсунуть симлинк.
+
+- Docker: опубликованные порты обходят INPUT, поэтому при установленном Docker правила в `DOCKER-USER` отбрасывают входящие новые соединения, кроме `ALLOW_PORTS`. Правила переприменяются юнитом `vps-hardening-docker.service` после старта Docker. Откат их удаляет.
+- `SUDO_NOPASSWD` по умолчанию `0`: украденный SSH-ключ больше не даёт root без пароля. В CI для проверки `sudo -n` включено явно.
+- Ключ репозитория CrowdSec проверяется по закреплённому отпечатку перед установкой.
+- Fedora: fail2ban банит через firewalld (`firewallcmd-rich-rules`).
+- sysctl: `kernel.sysrq=0`, `kernel.unprivileged_bpf_disabled=1`, `fs.suid_dumpable=0`, `net.ipv4.tcp_rfc1337=1`, `secure_redirects=0`.
+- `make checksums` создаёт `SHA256SUMS` для релизных файлов.
+
+### Добавлено
+- `apply_os_profile` и `detect_os` запоминают `VERSION_ID` (`OS_VERSION`) и пишут его в лог.
+- `harden.sh --apply-docker-user`: переприменение правил `DOCKER-USER` (его вызывает юнит).
+
 ## [0.3.1] - 2026-12-22
 
 ### Исправлено

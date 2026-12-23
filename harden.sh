@@ -23,6 +23,8 @@ PENDING_FILE="$BACKUP_ROOT/pending"
 INSTALL_PATH="/usr/local/sbin/vps-hardening"
 ROLLBACK_UNIT="vps-hardening-rollback"
 SSHD_DROPIN="/etc/ssh/sshd_config.d/10-hardening.conf"
+# packagecloud signing key of the CrowdSec apt repository (checked on install)
+CROWDSEC_KEY_FPR="6A89E3C2303A901A889971D3376ED5326E93CD0C"
 
 # Settings that may come from the environment or a config file.
 CONFIG_KEYS=(ADMIN_USER PUBKEY PUBKEY_FILE SSH_PORT SSH_ALLOW_FROM ALLOW_PORTS
@@ -36,6 +38,7 @@ BACKUP_DIR=""
 
 # Filled by apply_os_profile before any step runs.
 OS_ID=""
+OS_VERSION=""
 OS_FAMILY=""
 SUDO_GROUP=""
 SSH_SERVICE=""
@@ -55,9 +58,10 @@ Usage: harden.sh [options]
   -c, --config FILE   read KEY=VALUE settings (environment wins over the file)
   -n, --dry-run       show what would change, touch nothing (no root needed)
       --confirm       cancel the automatic rollback timer
-      --rollback      restore the backup of the earliest unconfirmed run (o
+      --rollback      restore the backup of the earliest unconfirmed run (or
                       the latest one) and restart ssh: files, firewall rules,
                       sudo group membership
+      --apply-docker-user  re-apply the DOCKER-USER rules (the boot unit runs it)
   -h, --help          this help
   -V, --version       print version
 
@@ -103,7 +107,7 @@ set_defaults() {
   SSH_ALLOW_FROM="${SSH_ALLOW_FROM:-}"
   ALLOW_PORTS="${ALLOW_PORTS-80/tcp 443/tcp}"
   WG_PORT="${WG_PORT:-}"
-  SUDO_NOPASSWD="${SUDO_NOPASSWD:-1}"
+  SUDO_NOPASSWD="${SUDO_NOPASSWD:-0}"
   BRUTEFORCE="${BRUTEFORCE:-fail2ban}"
   SSH_STRICT_CRYPTO="${SSH_STRICT_CRYPTO:-1}"
   INSTALL_AUDIT_TOOLS="${INSTALL_AUDIT_TOOLS:-0}"
@@ -280,11 +284,12 @@ rsa_hostkey_ok() {
   [[ -n $bits && $bits -ge 3072 ]]
 }
 
-# apply_os_profile ID
+# apply_os_profile ID [VERSION_ID]
 # One place that decides how this OS differs. Call it before the steps.
 apply_os_profile() {
   local id=${1:?}
   OS_ID=$id
+  OS_VERSION=${2:-}
   case "$OS_ID" in
     ubuntu|debian)
       OS_FAMILY=debian
@@ -303,13 +308,14 @@ apply_os_profile() {
 }
 
 detect_os() {
-  local id
+  local id version
   [[ -r /etc/os-release ]] || die "cannot read /etc/os-release"
   # shellcheck disable=SC1091
   id=$(. /etc/os-release && printf '%s\n' "$ID")
+  version=$(. /etc/os-release && printf '%s\n' "${VERSION_ID:-}")
   [[ -n $id ]] || die "cannot read /etc/os-release"
-  apply_os_profile "$id"
-  info "OS: $OS_ID ($OS_FAMILY), admin group $SUDO_GROUP, ssh service $SSH_SERVICE"
+  apply_os_profile "$id" "$version"
+  info "OS: $OS_ID $OS_VERSION ($OS_FAMILY), admin group $SUDO_GROUP, ssh service $SSH_SERVICE"
 }
 
 pkg_installed() {
@@ -504,10 +510,7 @@ step_firewall() {
     debian) step_firewall_debian ;;
     fedora) step_firewall_fedora ;;
   esac
-  if command -v docker >/dev/null; then
-    warn "Docker is installed: ports published with -p bypass the host firewall. Bind them to 127.0.0.1"
-    warn "or the WireGuard IP (e.g. -p 127.0.0.1:5432:5432), see README."
-  fi
+  step_docker
 }
 
 # snapshot_ufw: copy the files ufw keeps its rules, defaults and on/off state
@@ -548,6 +551,98 @@ step_firewall_debian() {
   fi
 }
 
+# uplink_iface: the first physical interface of a default route (IPv4, then
+# IPv6). Only real NICs have a device link in sysfs; tunnels, bridges and
+# container links do not, and they are not the way in from the internet.
+uplink_iface() {
+  local routes dev
+  routes=$({ ip -o route show default; ip -6 -o route show default; } 2>/dev/null || true)
+  while read -r dev; do
+    if [[ -e /sys/class/net/$dev/device ]]; then
+      printf '%s\n' "$dev"
+      return 0
+    fi
+  done < <(awk '{ for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1) }' <<<"$routes")
+  return 0
+}
+
+# uplink_zone: prints "IFACE ZONE". ZONE is empty when the interface is not
+# bound to a zone, so it falls back to the default zone.
+uplink_zone() {
+  local iface
+  iface=$(uplink_iface)
+  if [[ -n $iface ]]; then
+    printf '%s %s\n' "$iface" "$(firewall-cmd --get-zone-of-interface="$iface" 2>/dev/null || true)"
+  fi
+  return 0
+}
+
+# uplink_nm_connection: the NetworkManager profile of the uplink, if there is one.
+uplink_nm_connection() {
+  local iface con
+  if command -v nmcli >/dev/null; then
+    iface=$(uplink_iface)
+    if [[ -n $iface ]]; then
+      con=$(nmcli -g GENERAL.CONNECTION device show "$iface" 2>/dev/null || true)
+      if [[ -n $con && $con != "--" ]]; then printf '%s\n' "$con"; fi
+    fi
+  fi
+  return 0
+}
+
+# fw_save_uplink DIR: remember the uplink zone and its NetworkManager zone
+# before anything is changed.
+fw_save_uplink() {
+  local dir=$1 con cz
+  uplink_zone >"$dir/fw.iface"
+  con=$(uplink_nm_connection)
+  if [[ -n $con ]]; then
+    cz=$(nmcli -g connection.zone connection show "$con" 2>/dev/null || true)
+    printf '%s\t%s\n' "$con" "$cz" >"$dir/fw.nm"
+  fi
+}
+
+# fw_move_uplink: traffic is only checked against the zone of its interface.
+# Changing the default zone is not enough when NetworkManager has bound the
+# uplink to another zone (public, FedoraServer), so bind it to drop explicitly.
+fw_move_uplink() {
+  local iface zone con cz
+  iface=$(uplink_iface)
+  if [[ -z $iface ]]; then
+    warn "no default route found: the drop zone is not bound to any interface"
+    return 0
+  fi
+  zone=$(firewall-cmd --get-zone-of-interface="$iface" 2>/dev/null || true)
+  if dry; then
+    info "[dry-run] would move $iface from ${zone:-default zone} to drop"
+    return 0
+  fi
+  if [[ $zone != drop ]]; then
+    if [[ -n $zone ]]; then
+      fw_cmd --permanent --zone=drop --change-interface="$iface"
+    else
+      fw_cmd --permanent --zone=drop --add-interface="$iface"
+    fi
+  fi
+  con=$(uplink_nm_connection)
+  if [[ -n $con ]]; then
+    cz=$(nmcli -g connection.zone connection show "$con" 2>/dev/null || true)
+    if [[ $cz != drop ]]; then
+      nmcli connection modify "$con" connection.zone drop
+    fi
+  fi
+}
+
+# fw_check_uplink: true when the running firewall sees the uplink in drop.
+fw_check_uplink() {
+  local iface zone
+  iface=$(uplink_iface)
+  [[ -n $iface ]] || return 0
+  zone=$(firewall-cmd --get-zone-of-interface="$iface" 2>/dev/null || true)
+  zone=${zone:-$(firewall-cmd --get-default-zone 2>/dev/null || true)}
+  [[ $zone == drop ]]
+}
+
 # firewalld has no "limit" like ufw. A rich rule with limit value=6/m is the
 # same idea: the drop zone rejects everything that was not explicitly allowed.
 step_firewall_fedora() {
@@ -555,8 +650,10 @@ step_firewall_fedora() {
   if ! dry && systemctl is-active --quiet firewalld; then
     before=$(firewall-cmd --permanent --zone=drop --list-all 2>/dev/null || true)
     before+=$'\n'"zone=$(firewall-cmd --get-default-zone 2>/dev/null || true)"
+    before+=$'\n'"uplink=$(uplink_zone)"
   fi
   if [[ -n $BACKUP_DIR ]]; then
+    fw_save_uplink "$BACKUP_DIR"
     if systemctl is-active --quiet firewalld 2>/dev/null; then
       echo active >"$BACKUP_DIR/fw.state"
       firewall-cmd --get-default-zone >"$BACKUP_DIR/fw.zone" 2>/dev/null || true
@@ -570,6 +667,7 @@ step_firewall_fedora() {
   run systemctl enable --now firewalld
   if [[ $UFW_RESET == 1 ]]; then reset_firewalld_drop; fi
   fw_cmd --permanent --set-default-zone=drop
+  fw_move_uplink
   if [[ -n $SSH_ALLOW_FROM ]]; then
     for c in $SSH_ALLOW_FROM; do
       family=ipv4
@@ -585,9 +683,15 @@ step_firewall_fedora() {
   if [[ -n $WG_PORT ]]; then fw_cmd --permanent --zone=drop --add-port="${WG_PORT}/udp"; fi
   if dry; then return 0; fi
   firewall-cmd --reload >/dev/null
+  if ! fw_check_uplink; then
+    warn "uplink interface is not in zone drop after reload, restoring previous config"
+    restore_backup "$BACKUP_DIR"
+    die "firewalld: uplink interface is not in zone drop"
+  fi
   local after
   after=$(firewall-cmd --permanent --zone=drop --list-all 2>/dev/null || true)
   after+=$'\n'"zone=$(firewall-cmd --get-default-zone 2>/dev/null || true)"
+  after+=$'\n'"uplink=$(uplink_zone)"
   if [[ $before != "$after" ]]; then
     UFW_CHANGED=1; CHANGED=$((CHANGED + 1))
   fi
@@ -610,6 +714,9 @@ step_bruteforce() {
   log "5/7 brute-force protection: $BRUTEFORCE"
   case $BRUTEFORCE in
     fail2ban)
+      # Fedora: ban through firewalld (drop zone), not a raw iptables default
+      local banaction=""
+      if [[ $OS_FAMILY == fedora ]]; then banaction="banaction = firewallcmd-rich-rules"; fi
       put_file /etc/fail2ban/jail.d/sshd.local 644 <<CONF
 [sshd]
 enabled  = true
@@ -620,6 +727,7 @@ findtime = 10m
 bantime  = 1h
 bantime.increment = true
 bantime.maxtime   = 1w
+${banaction}
 CONF
       run systemctl enable --now fail2ban
       if [[ $LAST_CHANGED == 1 ]]; then run systemctl restart fail2ban; fi
@@ -639,7 +747,17 @@ install_crowdsec() {
   if [[ ! -s $key ]]; then
     run install -d -m 755 /etc/apt/keyrings
     if dry; then info "[dry-run] would fetch CrowdSec repo key"
-    else curl -fsSL https://packagecloud.io/crowdsec/crowdsec/gpgkey | gpg --dearmor -o "$key"; fi
+    else
+      # the key must match the pinned fingerprint before it is trusted by apt
+      local tmpkey fpr_list got
+      tmpkey=$(mktemp)
+      curl -fsSL https://packagecloud.io/crowdsec/crowdsec/gpgkey -o "$tmpkey" || die "cannot download CrowdSec repo key"
+      fpr_list=$(gpg --batch --with-colons --show-keys "$tmpkey" 2>/dev/null)
+      got=$(awk -F: '$1 == "fpr" { print $10; exit }' <<<"$fpr_list")
+      [[ $got == "$CROWDSEC_KEY_FPR" ]] || { rm -f "$tmpkey"; die "CrowdSec repo key fingerprint is '$got', expected $CROWDSEC_KEY_FPR"; }
+      gpg --batch --dearmor -o "$key" "$tmpkey"
+      rm -f "$tmpkey"
+    fi
   fi
   put_file "$list" 644 <<<"deb [signed-by=$key] https://packagecloud.io/crowdsec/crowdsec/any any main"
   local bouncer=crowdsec-firewall-bouncer-iptables
@@ -651,6 +769,123 @@ install_crowdsec() {
   fi
   # CrowdSec reads sshd logs, so a custom SSH port needs no extra config.
   run systemctl enable --now crowdsec
+}
+
+# --- Docker: published ports bypass INPUT, so they are filtered in DOCKER-USER
+
+DOCKER_USER_CONF="${DOCKER_USER_CONF:-/etc/vps-hardening/docker-user.conf}"
+DOCKER_UNIT=vps-hardening-docker.service
+DOCKER_TAG=vps-hardening-docker
+
+# docker_user_clear BIN: delete our rules from the DOCKER-USER chain.
+docker_user_clear() {
+  local bin=$1 line rule
+  local -a lines=() spec=()
+  "$bin" -S DOCKER-USER >/dev/null 2>&1 || return 0
+  while read -r line; do lines+=("$line"); done < <("$bin" -S DOCKER-USER 2>/dev/null | grep -- "$DOCKER_TAG" || true)
+  for rule in "${lines[@]}"; do
+    read -ra spec <<<"$rule"
+    "$bin" -D DOCKER-USER "${spec[@]:2}" || true
+  done
+  return 0
+}
+
+# docker_user_apply BIN IFACE PORT...: accept replies, accept the allowed
+# published TCP ports from IFACE, drop every other new connection from IFACE.
+docker_user_apply() {
+  local bin=$1 up=$2 p i
+  shift 2
+  local -a specs=() spec=()
+  specs+=("-i $up -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment $DOCKER_TAG -j RETURN")
+  for p in "$@"; do
+    specs+=("-i $up -p tcp -m conntrack --ctorigdstport $p -m comment --comment $DOCKER_TAG -j RETURN")
+  done
+  specs+=("-i $up -m comment --comment $DOCKER_TAG -j DROP")
+  docker_user_clear "$bin"
+  # -I inserts at the top, so insert the last rule first to keep the order
+  for ((i = ${#specs[@]} - 1; i >= 0; i--)); do
+    read -ra spec <<<"${specs[i]}"
+    "$bin" -I DOCKER-USER 1 "${spec[@]}" || return 1
+  done
+}
+
+# apply_docker_user: the rules for IPv4 and IPv6. Used by the install step and
+# by the boot unit (vps-hardening --apply-docker-user).
+apply_docker_user() {
+  local up bin tcp=""
+  if [[ ! -r $DOCKER_USER_CONF ]]; then
+    warn "missing $DOCKER_USER_CONF"
+    return 1
+  fi
+  tcp=$(sed -n 's/^ALLOW_TCP="\(.*\)"$/\1/p' "$DOCKER_USER_CONF")
+  up=$(uplink_iface)
+  if [[ -z $up ]]; then
+    warn "no physical default-route interface found: cannot filter Docker ports"
+    return 1
+  fi
+  for bin in iptables ip6tables; do
+    command -v "$bin" >/dev/null || continue
+    if ! "$bin" -S DOCKER-USER >/dev/null 2>&1; then
+      if [[ $bin == iptables ]]; then warn "DOCKER-USER chain not found (is docker running?)"; return 1; fi
+      continue
+    fi
+    # shellcheck disable=SC2086
+    docker_user_apply "$bin" "$up" $tcp || { warn "$bin: DOCKER-USER rules not applied"; return 1; }
+  done
+  info "DOCKER-USER: published ports closed except ${tcp:-none} (tcp, from $up)"
+}
+
+# docker_user_remove: stop the boot unit and delete our rules (rollback).
+docker_user_remove() {
+  if command -v systemctl >/dev/null; then
+    systemctl disable --now "$DOCKER_UNIT" >/dev/null 2>&1 || true
+  fi
+  local bin
+  for bin in iptables ip6tables; do
+    if command -v "$bin" >/dev/null; then docker_user_clear "$bin"; fi
+  done
+  return 0
+}
+
+# step_docker: only when Docker is installed.
+step_docker() {
+  command -v docker >/dev/null || return 0
+  log "docker: published container ports are closed except ALLOW_PORTS"
+  local tcp="" p
+  for p in $ALLOW_PORTS; do
+    if [[ $p =~ ^([0-9]+)/tcp$ ]]; then
+      tcp+="${BASH_REMATCH[1]} "
+    else
+      warn "Docker: $p is not opened for published ports (only single tcp ports are supported)"
+    fi
+  done
+  put_file "$DOCKER_USER_CONF" 600 <<<"ALLOW_TCP=\"${tcp% }\""
+  put_file "/etc/systemd/system/$DOCKER_UNIT" 644 <<UNIT
+[Unit]
+Description=vps-hardening: DOCKER-USER firewall rules
+After=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$INSTALL_PATH --apply-docker-user
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  run install -m 755 "$(readlink -f "${BASH_SOURCE[0]}")" "$INSTALL_PATH"
+  run systemctl daemon-reload
+  run systemctl enable "$DOCKER_UNIT"
+  if dry; then return 0; fi
+  if ! systemctl is-active --quiet docker; then
+    warn "docker is not running: rules apply when it starts, or run: $INSTALL_PATH --apply-docker-user"
+    return 0
+  fi
+  if ! apply_docker_user; then
+    restore_backup "$BACKUP_DIR"
+    die "DOCKER-USER rules failed, previous state restored"
+  fi
 }
 
 step_updates() {
@@ -699,6 +934,12 @@ net.ipv4.tcp_syncookies = 1
 kernel.kptr_restrict = 2
 kernel.dmesg_restrict = 1
 kernel.yama.ptrace_scope = 1
+kernel.sysrq = 0
+kernel.unprivileged_bpf_disabled = 1
+fs.suid_dumpable = 0
+net.ipv4.tcp_rfc1337 = 1
+net.ipv4.conf.all.secure_redirects = 0
+net.ipv4.conf.default.secure_redirects = 0
 CONF
   if [[ $LAST_CHANGED == 1 ]]; then run sysctl --system -q; fi
 }
@@ -821,6 +1062,30 @@ restore_ufw() {
   fi
 }
 
+# restore_uplink DIR: put the uplink interface and its NetworkManager profile
+# back into the zones they had before the run. Needs firewalld still running.
+restore_uplink() {
+  local dir=$1 iface zone con cz
+  [[ -e $dir/fw.iface || -e $dir/fw.nm ]] || return 0
+  command -v firewall-cmd >/dev/null || return 0
+  if [[ -s $dir/fw.iface ]]; then
+    read -r iface zone <"$dir/fw.iface" || true
+    if [[ -n ${zone:-} ]]; then
+      firewall-cmd --permanent --zone="$zone" --change-interface="$iface" >/dev/null 2>&1 \
+        || warn "could not move $iface back to zone $zone"
+    else
+      firewall-cmd --permanent --zone=drop --remove-interface="$iface" >/dev/null 2>&1 || true
+    fi
+  fi
+  if [[ -s $dir/fw.nm ]] && command -v nmcli >/dev/null; then
+    IFS=$'\t' read -r con cz <"$dir/fw.nm" || true
+    nmcli connection modify "$con" connection.zone "${cz:-}" 2>/dev/null \
+      || warn "could not restore connection.zone of $con"
+  fi
+  firewall-cmd --reload >/dev/null 2>&1 || true
+  info "uplink interface zone restored"
+}
+
 # restore_firewalld DIR: put the drop zone back as it was: drop what was
 # added since the snapshot, re-add what UFW_RESET=1 removed.
 restore_firewalld() {
@@ -855,6 +1120,7 @@ restore_backup() {
   local dir=${1:-} f rel zone
   [[ -n $dir && -d $dir ]] || die "no backup directory to restore"
   log "restoring from $dir"
+  docker_user_remove
   restore_groups "$dir"
   if [[ -f $dir/created.list ]]; then
     while IFS= read -r f; do [[ -n $f ]] && rm -f -- "$f" && info "removed $f"; done <"$dir/created.list"
@@ -867,6 +1133,7 @@ restore_backup() {
     info "restored $rel"
   done < <(find "$dir" -type f -print0)
   restore_ufw "$dir"
+  restore_uplink "$dir"
   if [[ $(cat "$dir/fw.state" 2>/dev/null) == inactive ]]; then
     systemctl disable --now firewalld >/dev/null 2>&1 || true; info "firewalld stopped (was inactive before)"
   else
@@ -894,6 +1161,7 @@ main() {
       -c|--config) config=${2:?--config needs a file}; shift ;;
       -n|--dry-run) DRY_RUN=1 ;;
       --confirm) action=confirm ;;
+      --apply-docker-user) action=docker-user ;;
       --rollback) action=rollback; if [[ ${2:-} == /* ]]; then rollback_dir=$2; shift; fi ;;
       -h|--help) usage; exit 0 ;;
       -V|--version) echo "$VERSION"; exit 0 ;;
@@ -904,6 +1172,10 @@ main() {
 
   case $action in
     confirm) confirm; return ;;
+    docker-user)
+      [[ $EUID -eq 0 ]] || die "run as root"
+      apply_docker_user || die "DOCKER-USER rules not applied"
+      return ;;
     rollback)
       [[ $EUID -eq 0 ]] || die "run as root"
       rollback_dir=$(rollback_target "${rollback_dir:-}")

@@ -119,6 +119,20 @@ find_sshd() {
   [[ $output != *"ufw "* ]]
 }
 
+@test "uplink_iface skips devices without a NIC (lo has no sysfs device link)" {
+  run bash -c '
+    export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+    cat >"$BATS_TEST_TMPDIR/bin/ip" <<EOF
+#!/bin/sh
+case "\$*" in *-6*) ;; *) echo "default dev lo metric 1" ;; esac
+EOF
+    chmod +x "$BATS_TEST_TMPDIR/bin/ip"
+    source "$H"; uplink_iface
+  '
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
 @test "sudoers rule is the form both sudo and sudo-rs accept" {
   run bash -c 'source "$H"; sudoers_rule deploy 1; sudoers_rule ops 0'
   [ "$status" -eq 0 ]
